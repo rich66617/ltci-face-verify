@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.1.0</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.ltci</groupId>
+    <artifactId>ltci-face-demo</artifactId>
+    <version>1.0.0</version>
+    <name>ltci-face-demo</name>
+    <description>长护险人脸认证引擎验证</description>
+
+    <properties>
+        <java.version>17</java.version>
+        <opencv.version>4.9.0-0</opencv.version>
+        <onnxruntime.version>1.19.2</onnxruntime.version>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <!-- 方案 2：人脸特征写入 MySQL，需要 JDBC 与 MySQL 驱动 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-jdbc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- OpenCV Java 绑定，内置 Windows/Linux/macOS native，无需另装 OpenCV -->
+        <dependency>
+            <groupId>org.openpnp</groupId>
+            <artifactId>opencv</artifactId>
+            <version>${opencv.version}</version>
+        </dependency>
+
+        <!--
+            ONNX Runtime 只用于活体模型推理。
+            不用 OpenCV 的 Dnn 模块，是因为 openpnp 的 opencv 包在编译时关闭了 dnn，
+            调用 Dnn.readNetFromONNX 会直接抛 UnsatisfiedLinkError。
+            注：聚合包含全平台 native（约 90MB），正式部署可按平台换成 win-x64 / linux-x64 classifier。
+        -->
+        <dependency>
+            <groupId>com.microsoft.onnxruntime</groupId>
+            <artifactId>onnxruntime</artifactId>
+            <version>${onnxruntime.version}</version>
+        </dependency>
+
+        <!--
+            纯 Java WebP 解码器，仅作为 OpenCV 的兜底。
+            openpnp 的 opencv 包只编译进了 JPEG/PNG/TIFF/JPEG2000，没有 WebP；
+            而安卓相册、QQ/微信保存的图片经常是 WebP，直接 imdecode 会返回空。
+        -->
+        <dependency>
+            <groupId>com.twelvemonkeys.imageio</groupId>
+            <artifactId>imageio-webp</artifactId>
+            <version>3.11.0</version>
+        </dependency>
+
+        <!--
+            视频抽帧的纯 Java 兜底解码器（H.264）。
+            为什么需要它：OpenCV 处理不了视频（openpnp 包裁掉了 videoio），
+            而 ffmpeg 是外部进程，部署机没装就跑不了。jcodec 不依赖任何外部程序，
+            微信/iPhone/主流安卓录出来的 mp4 都是 H.264，日常够用；
+            装了 ffmpeg 时优先走 ffmpeg（见 VideoFrameExtractor），H.265 才需要它。
+            jcodec-javase 提供 FrameGrabber → BufferedImage 的桥接，体积很小。
+        -->
+        <dependency>
+            <groupId>org.jcodec</groupId>
+            <artifactId>jcodec</artifactId>
+            <version>0.2.5</version>
+        </dependency>
+        <dependency>
+            <groupId>org.jcodec</groupId>
+            <artifactId>jcodec-javase</artifactId>
+            <version>0.2.5</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

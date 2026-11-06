@@ -1,0 +1,147 @@
+server:
+  port: 8090
+  servlet:
+    encoding:
+      charset: UTF-8
+      force: true
+
+spring:
+  application:
+    name: ltci-face-demo
+  # 方案 2：人脸特征入库。数据库与主业务库共用，表由 sql/ltci_face_record_20261102.sql 创建。
+  # 生产用环境变量注入，不要把真实密码提交到仓库。
+  datasource:
+    url: "${FACE_DB_URL:jdbc:mysql://192.168.124.21:3306/ltci?useUnicode=true&characterEncoding=utf8&zeroDateTimeBehavior=convertToNull&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai}"
+    username: "${FACE_DB_USER:ltci}"
+    password: "${FACE_DB_PASSWORD:LtciDev#2026}"
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 5
+      minimum-idle: 1
+      connection-timeout: 5000
+  servlet:
+    multipart:
+      # 照片：手机端直传原图（不在前端压缩），12MP 约 4~8MB；
+      # 视频：生存认证录 1 分钟，720p 约 15~40MB，1080p 高码率机型可能到 80MB。两个都要留足。
+      max-file-size: 120MB
+      max-request-size: 160MB
+      file-size-threshold: 2MB
+  # 静态页不缓存：手机浏览器（尤其微信内置浏览器）缓存极顽固，改版后看不到新版
+  web:
+    resources:
+      cache:
+        period: 0
+  mvc:
+    static-path-pattern: /**
+
+face:
+  # 模型目录（相对启动工作目录）。放进项目根目录的 models/ 下，不打包进 jar，方便替换。
+  yunet-model: models/face_detection_yunet_2023mar.onnx
+  sface-model: models/face_recognition_sface_2021dec.onnx
+  # 检测置信度阈值，低于此值的人脸框被丢弃
+  # 实测（参数实验结果.md）：0.3~0.9 之间检出率几乎无差异，0.9 只在极小脸/大侧脸时才掉。
+  # 结论：0.7 已经够用，不要为了"优化"把它降到 0.5，降了不会多检出，只会多误检。
+  detect-threshold: 0.7
+  # 超过该边长先缩放再检测，控制耗时
+  max-side: 1280
+  # 人脸框最小宽度（原图坐标），低于则提示"靠近一些"
+  # 脸宽 60px 在 1280 长边里只占 4.7%，对齐到 112×112 要放大近 2 倍，真实场景细节不足，所以不降到 60。
+  # 小脸问题靠采集引导解决（提示靠近），不是靠降门槛。
+  min-face-width: 80
+  # 比对判定阈值：余弦相似度 >= 该值判为同一人。
+  #
+  # 2026-11-05 起判定改成三档，不再是过/不过二元：
+  #   >= match-threshold        → PASS    直接放行
+  #   review-threshold ~ 上面    → REVIEW  放行但打抽查标记，进监管抽查池
+  #   < review-threshold        → REJECT  拒绝
+  # 三档的理由：经办机构只有 3 个人，做不了逐单复核；但二元判定让灰区只能二选一 ——
+  # 放宽则放水，收紧则老人反复重拍投诉。灰区放行 + 事后抽查，是人手有限时的唯一可行解。
+  #
+  # 2026-11-05 用真实样本重算（校准报告/20261105-150838）：3 人 17 张手机自拍，
+  # 同人 41 对 0.5094~0.8692、异人 95 对 -0.1483~0.4191，工具推荐 0.464。
+  # 0.30 的实际危害已实测：桐晗 vs 董悦轩 25 对里有 20 对落在 0.35~0.42，
+  # 全部高于 0.30 —— 拿一个人的脸能过另一个人的核验，必须抬阈值。
+  #
+  # 取 0.46：挡住当前最高异人分 0.4191，给同人最低分 0.5094 留 0.05 余量。
+  # 余量偏薄（老人暗光/卧床角度会把同人分继续往下拉），凑够 20 人必须再算一次，
+  # 这份样本量（95 对异人）撑不起 FAR=1e-3 的结论，0.46 是「现有数据最优」而非终值。
+  match-threshold: 0.46
+  # 灰区下限：0.40 ~ 0.46 之间放行但标记 review=true，交监管抽查。
+  # 0.40 的依据：当前 95 对异人里最高 0.4191，压在 0.40 以下再收一档反而漏；
+  # 这个区间正是「像但不像到底」的部分，人工看一眼就能判，比机器硬判准。
+  review-threshold: 0.40
+  quality:
+    # 亮度和清晰度都在人脸 ROI 上算，不看整图：整图均值会被暗背景拖低，
+    # 实测脸缩到 30% 贴黑底时整图亮度只有 6（11/11 被判偏暗），而 ROI 亮度 124 完全正常。
+    min-brightness: 40
+    max-brightness: 220
+    # 清晰度在人脸 ROI（裁脸后缩到 128×128）上算。
+    # 实测：正常图 ROI 清晰度约 1121、严重模糊约 94、轻微手抖约 377；整图算法会把 240px 小图误判成模糊。
+    # 120 能抓住严重模糊，放过轻微手抖（轻微模糊不影响比对，不该拦）。
+    min-sharpness: 120
+  # 静默活体：MiniFASNetV2 + V1SE 双模型融合，Apache 2.0
+  liveness:
+    v2-model: models/MiniFASNetV2.onnx
+    v1se-model: models/MiniFASNetV1SE.onnx
+    # 裁剪倍率，官方取值：V2 = 2.7，V1SE = 4.0
+    v2-scale: 2.7
+    v1se-scale: 4.0
+    # 是否把像素归一到 [0,1]。上游两份实现说法不一致，已实测确认：本模型吃 0~255 原始值，必须为 false，
+    # 改成 true 会导致所有输入（含真人）都被判成屏幕翻拍。勿改。
+    normalize: false
+  # 核验票据（2026-11-05）
+  # 核验结论带 HMAC-SHA256 签名交给主后端，主后端验签通过才认这个分数。
+  # 否则前端抓包把 similarity 改成 100 就能过，活体 + 比对做得再准也白搭。
+  ticket:
+    enabled: true
+    # ⚠️ 必须与主后端 ltci.face.ticket-secret 完全一致，不一致会导致所有核验被拒。
+    # 正式环境用环境变量注入，不要用这个默认值。
+    secret: "${FACE_TICKET_SECRET:ltci-face-ticket-2026-change-me}"
+    # 票有效期（秒）：一次核验从算出结论到主后端落库通常是几秒，5 分钟足够
+    ttl-seconds: 300
+    # 活体概率阈值，低于此值判为非活体
+    threshold: 0.5
+  # 视频认证（/api/face/mp/verify-video）
+  video:
+    # ffmpeg 可执行文件路径。留空 = 自动查找（tools/ffmpeg/bin/ → PATH）。
+    # 装了 ffmpeg 就能解 H.265 等所有编码；没装则走内置 jcodec，只认 H.264（微信和主流手机录的就是 H.264）。
+    # 生产环境建议装：apt install ffmpeg / 解压 Windows 静态包到 tools/ffmpeg。
+    ffmpeg: ""
+    # 抽多少帧。24 帧里挑 6 帧参与投票（2026-11-05 随 1 分钟时长上调，从 16 提到 24）。
+    # 1 分钟铺 24 帧 ≈ 每 2.5 秒一张，够覆盖老人从走到镜头前到抬头的过程；
+    # 再往上加只是重复采样同一张脸，耗时会线性涨（每帧约 90~190ms）。
+    max-frames: 24
+    # 抽出来的帧先缩到这个长边再推理，和照片走同一套两级检测
+    max-side: 1280
+    # 时长下限：太短的视频没有足够帧可挑，也容易是截取的一小段
+    min-duration: 1.0
+    # 时长上限：前端录 1 分钟（60 秒），这里留 75 秒余量（部分安卓机型会多录几百毫秒）。
+    # 上限放太宽只会拖慢上传和抽帧，不增加判定信息量 —— 判定强度取决于抽帧数，不取决于秒数。
+    max-duration: 75
+    # 视频大小上限（字节），100MB。1 分钟 1080p 高码率机型可能到 60~80MB，超出直接拒，不做解码。
+    max-bytes: 104857600
+  # 小程序端（/api/face/mp/**）配置
+  mp:
+    # 特征存储：mysql = 写 ltci_face_record（方案 2，生产，共享库 192.168.124.21）；file = 本地 TSV（无数据库时演示用）
+    store: "${FACE_STORE:mysql}"
+    # 32 字节 Base64 密钥。生产用环境变量 FACE_ENCRYPTION_KEY 覆盖；一旦上线换密钥，已入库特征将无法解密。
+    # 生成示例：openssl rand -base64 32
+    encryption-key: "${FACE_ENCRYPTION_KEY:cyfJYYt5ophEp5v4DH1wfJcARsnjvGR3tBbKxuolMSw=}"
+    # 建档人员类型。小程序统一用 mpUserId，固定 MP；接入后台人员库后可改 ASSESSOR / WORKER / INSURED。
+    user-type: "${FACE_USER_TYPE:MP}"
+    # 以下三项只在 store=file 时生效
+    # 建档特征库落盘位置：只存 128 维特征向量，不存原图。
+    template-file: face-templates.tsv
+    # 建档变更留痕（建档/换底照/删除都追加一条，只增不改）。
+    template-history-file: face-templates.history.tsv
+    # 每次核验的结论留痕，无论通过与否。后续可同样切到 ltci_face_verify_log 表。
+    verify-log-file: face-verify-log.tsv
+    # 视频去重台账（只存哈希，不存视频）。
+    video-seen-file: face-video-seen.tsv
+    # 采集期把原图另存到这里，供阈值校准重算（目录名与 calibrate.genuine-dir 保持一致）。
+    # 【上线前必须置空】留空即关闭；真实人脸照片属于敏感个人信息，不能长期留存。
+    sample-dir: 校准样本
+
+logging:
+  level:
+    com.ltci.face: INFO

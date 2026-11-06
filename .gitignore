@@ -1,0 +1,59 @@
+target/
+*.log
+run.log
+app.log
+shot*.png
+.idea/
+*.iml
+
+# 模型 40MB，不进仓库，用 下载模型.bat 拉取
+models/*.onnx
+
+# 真实护工照片含个人信息（敏感个人信息），绝对不进仓库
+校准样本/
+
+# 测试照片涉及肖像权，不进仓库
+samples/
+
+# 效果截图里含测试用人物照片，不进仓库
+预览图/
+
+# 建档特征库含生物特征（不可还原为原图，但仍是敏感个人信息），不进仓库
+face-templates.json
+face-templates.tsv
+# 建档变更留痕与核验记录含人员编号、业务单号，同样不进仓库
+face-templates.history.tsv
+face-verify-log.tsv
+face-video-seen.tsv
+
+# 调试落盘的图（检测失败时会存原图，里面是真实人脸）
+调试图/
+
+# 网图样本：肖像权问题，且不是本人采集，不该跟着仓库走
+_非真人样本/
+
+# 证书私钥（HTTPS 自签用，各机器自己生成）
+ssl/
+*.p12
+*.jks
+
+# 临时调试脚本与逐对比对明细（含样本文件路径）
+_*.sh
+_pairs_detail.tsv
+
+# ffmpeg 静态包约 105MB，不进仓库，各机器自己放 tools/ffmpeg/bin/
+tools/ffmpeg/
+tools/_dl/
+
+# 日志归档（app.log.2026-xx-xx.0.gz）
+*.log.*
+*.gz
+
+# 临时测试产物（60 秒测试视频、接口返回 JSON）
+_test_*
+_r*.json
+_*.log
+
+# 抽查池记录（含人员编号、业务单号，测试期留档不进仓库）
+face-review.tsv
+_face-review*.tsv

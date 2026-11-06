@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
+<title>人脸核验 · 手机端</title>
+<style>
+  :root {
+    --blue: #2563eb;
+    --blue-dark: #1d4ed8;
+    --blue-light: #eff6ff;
+    --green: #16a34a;
+    --green-light: #f0fdf4;
+    --red: #dc2626;
+    --red-light: #fef2f2;
+    --amber: #d97706;
+    --text: #1e293b;
+    --muted: #64748b;
+    --line: #e2e8f0;
+    --bg: #f1f5f9;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html { -webkit-text-size-adjust: 100%; overflow-x: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.55;
+    padding: 16px 14px calc(28px + env(safe-area-inset-bottom));
+    font-size: 15px;
+    overflow-x: hidden;
+  }
+  .wrap { max-width: 560px; margin: 0 auto; }
+
+  header { padding: 2px 2px 14px; }
+  h1 { font-size: 19px; font-weight: 600; letter-spacing: .2px; display: flex; align-items: center; gap: 8px; }
+  .tag {
+    font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 999px;
+    background: var(--blue-light); color: var(--blue-dark); border: 1px solid #dbeafe;
+  }
+  .tag .dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--green); margin-right: 4px; vertical-align: 1px; }
+  .tag.off { background: var(--red-light); color: var(--red); border-color: #fecaca; }
+  .tag.off .dot { background: var(--red); }
+  .sub { color: var(--muted); font-size: 12.5px; margin-top: 5px; }
+
+  .card {
+    background: #fff; border: 1px solid var(--line); border-radius: 14px;
+    padding: 12px; margin-bottom: 12px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .04);
+  }
+  .card-head { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
+  .idx {
+    flex: none; width: 22px; height: 22px; border-radius: 50%;
+    background: var(--blue); color: #fff; font-size: 12px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .idx.done { background: var(--green); }
+  .card-title { font-size: 14px; font-weight: 600; }
+  .card-hint { font-size: 12px; color: var(--muted); font-weight: 400; }
+
+  .preview {
+    height: 178px; border-radius: 10px; background: #f8fafc;
+    border: 1px solid var(--line); overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .preview canvas { max-width: 100%; max-height: 178px; width: auto; height: auto; display: block; }
+  .preview img { max-width: 100%; max-height: 178px; width: auto; height: auto; display: block; }
+  .ph { text-align: center; color: #94a3b8; font-size: 12.5px; padding: 0 24px; }
+  .ph b { display: block; font-size: 13px; color: var(--muted); font-weight: 500; margin-bottom: 3px; }
+
+  .acts { display: flex; gap: 8px; margin-top: 10px; }
+  .btn {
+    border: 1px solid var(--line); background: #fff; color: var(--text);
+    border-radius: 10px; font-size: 14px; font-family: inherit; font-weight: 500;
+    padding: 10px 12px; flex: 1; cursor: pointer;
+    transition: background .12s, border-color .12s, transform .06s;
+  }
+  .btn:active { transform: scale(.985); background: #f1f5f9; }
+  .btn.primary {
+    background: var(--blue); border-color: var(--blue); color: #fff;
+    width: 100%; flex: none; padding: 14px; font-size: 16px; font-weight: 600;
+    box-shadow: 0 4px 12px rgba(37, 99, 235, .22);
+  }
+  .btn.primary:disabled { background: #cbd5e1; border-color: #cbd5e1; box-shadow: none; color: #f8fafc; }
+  .btn.primary:active:not(:disabled) { background: var(--blue-dark); }
+  .btn.ghost { color: var(--blue-dark); border-color: #dbeafe; background: var(--blue-light); }
+
+  .meta { margin-top: 9px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .meta:empty { margin-top: 0; }
+  .chip {
+    font-size: 11.5px; color: var(--muted); background: #f8fafc;
+    border: 1px solid var(--line); border-radius: 6px; padding: 2px 7px;
+  }
+  .chip b { color: var(--text); font-weight: 600; }
+  .chip.ok { background: var(--green-light); border-color: #bbf7d0; color: #15803d; }
+  .chip.bad { background: var(--red-light); border-color: #fecaca; color: #b91c1c; }
+  .warn-line { margin-top: 7px; font-size: 12px; color: var(--amber); }
+
+  .res { display: none; margin-top: 4px; }
+  .res.show { display: block; animation: pop .22s ease-out; }
+  @keyframes pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  .res-card {
+    border-radius: 14px; padding: 18px 16px; text-align: center;
+    border: 1px solid var(--line); background: #fff;
+  }
+  .res-card.pass { background: var(--green-light); border-color: #bbf7d0; }
+  .res-card.fail { background: var(--red-light); border-color: #fecaca; }
+  .score { font-size: 40px; font-weight: 700; line-height: 1.1; letter-spacing: -1px; }
+  .res-card.pass .score { color: var(--green); }
+  .res-card.fail .score { color: var(--red); }
+  .verdict { font-size: 16px; font-weight: 600; margin-top: 4px; }
+  .score-note { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  .gauge { position: relative; height: 7px; border-radius: 999px; background: #e2e8f0; margin: 16px 0 6px; overflow: hidden; }
+  .gauge-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; transition: width .5s cubic-bezier(.2,.8,.3,1); }
+  .res-card.pass .gauge-fill { background: var(--green); }
+  .res-card.fail .gauge-fill { background: var(--red); }
+  .gauge-mark { position: absolute; top: -3px; bottom: -3px; width: 2px; background: #475569; border-radius: 2px; }
+  .gauge-labels { display: flex; justify-content: space-between; font-size: 10.5px; color: #94a3b8; }
+
+  .checks { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }
+  .check {
+    border-radius: 10px; padding: 9px 8px; text-align: left;
+    border: 1px solid var(--line); background: rgba(255,255,255,.75);
+  }
+  .check .k { font-size: 11px; color: var(--muted); }
+  .check .v { font-size: 14px; font-weight: 600; margin-top: 1px; }
+  .check.ok .v { color: var(--green); }
+  .check.bad .v { color: var(--red); }
+
+  .kv { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(148,163,184,.35); display: grid; grid-template-columns: 1fr 1fr; gap: 7px 12px; }
+  .kv div { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
+  .kv b { color: var(--text); font-weight: 600; }
+
+  .note {
+    margin-top: 16px; font-size: 11.5px; color: var(--muted); line-height: 1.7;
+    background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 12px 13px;
+  }
+  .note b { color: var(--text); }
+  .note .amber { color: var(--amber); font-weight: 600; }
+
+  .toast {
+    position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translate(-50%, 12px);
+    background: rgba(15,23,42,.92); color: #fff; font-size: 13px; padding: 9px 16px; border-radius: 999px;
+    opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; max-width: 86vw; text-align: center; z-index: 99;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  .loading { display: inline-block; width: 13px; height: 13px; border: 2px solid rgba(255,255,255,.45); border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* 不能用 display:none，iOS/微信里点击会失效 */
+  .hidden-file { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>人脸核验 <span class="tag" id="engTag"><span class="dot"></span>检测中</span></h1>
+    <div class="sub">YuNet 检测 + SFace 比对 + MiniFASNet 静默活体 · 全部本地推理</div>
+  </header>
+
+  <section class="card" id="c1">
+    <div class="card-head">
+      <div class="idx" id="i1">1</div>
+      <div>
+        <div class="card-title">基准照片</div>
+        <div class="card-hint">系统里已留存的登记照</div>
+      </div>
+    </div>
+    <div class="preview" id="p1">
+      <div class="ph"><b>尚未选择</b>拍照或从相册选择一张正面照</div>
+    </div>
+    <div class="acts">
+      <button class="btn ghost" data-key="1" data-cam="1">拍照</button>
+      <button class="btn" data-key="1" data-cam="0">相册</button>
+    </div>
+    <div class="meta" id="m1"></div>
+  </section>
+
+  <section class="card" id="c2">
+    <div class="card-head">
+      <div class="idx" id="i2">2</div>
+      <div>
+        <div class="card-title">核验照片</div>
+        <div class="card-hint">现场拍一张，或拿屏幕里的照片试防伪</div>
+      </div>
+    </div>
+    <div class="preview" id="p2">
+      <div class="ph"><b>尚未选择</b>建议现场拍摄，光线要足</div>
+    </div>
+    <div class="acts">
+      <button class="btn ghost" data-key="2" data-cam="1">拍照</button>
+      <button class="btn" data-key="2" data-cam="0">相册</button>
+    </div>
+    <div class="meta" id="m2"></div>
+  </section>
+
+  <button class="btn primary" id="go" disabled>开始核验</button>
+
+  <section class="res" id="res"></section>
+
+  <div class="note">
+    <b>演示建议：</b>两张都拍本人 → 通过；第二张改拍<b>手机屏幕上的自己</b>（翻拍）→ 活体拦截。
+    当前为算法验证版，<span class="amber">未覆盖 3D 面具与深度伪造</span>，正式上线需叠加动作配合或红外活体。
+    <div style="margin-top:8px;color:#94a3b8;font-size:11px">v1.4 · 支持 HEIC 相册照片</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- 常驻隐藏 input：iOS/微信里动态创建再 click 会被拦截，必须提前挂在 DOM 上 -->
+<input type="file" id="in1c" class="hidden-file" accept="image/*" capture="environment">
+<input type="file" id="in1g" class="hidden-file" accept="image/*">
+<input type="file" id="in2c" class="hidden-file" accept="image/*" capture="environment">
+<input type="file" id="in2g" class="hidden-file" accept="image/*">
+
+<script>
+const state = { file1: null, file2: null, busy: false };
+const els = {
+  res: document.getElementById('res'),
+  go: document.getElementById('go'),
+  toast: document.getElementById('toast'),
+  engTag: document.getElementById('engTag')
+};
+
+/* ---------- 引擎状态 ---------- */
+fetch('/api/face/info', { cache: 'no-store' })
+  .then(r => r.json())
+  .then(r => {
+    if (r.code === 0 && r.data.ready) {
+      els.engTag.innerHTML = '<span class="dot"></span>引擎就绪';
+    } else {
+      els.engTag.className = 'tag off';
+      els.engTag.innerHTML = '<span class="dot"></span>引擎未就绪';
+    }
+  })
+  .catch(() => {
+    els.engTag.className = 'tag off';
+    els.engTag.innerHTML = '<span class="dot"></span>连接失败';
+  });
+
+/* ---------- 选图 ---------- */
+document.querySelectorAll('.acts .btn').forEach(b => {
+  b.addEventListener('click', () => {
+    const inp = document.getElementById('in' + b.dataset.key + (b.dataset.cam === '1' ? 'c' : 'g'));
+    if (!inp) return;
+    inp.value = ''; // 同一张图连选两次也要触发 change
+    inp.click();
+  });
+});
+
+document.querySelectorAll('.hidden-file').forEach(inp => {
+  inp.addEventListener('change', () => {
+    if (inp.files && inp.files[0]) handle(inp.id.charAt(2), inp.files[0]);
+  });
+});
+
+function fmtSize(n) {
+  if (n == null) return '-';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return Math.round(n / 1024) + ' KB';
+  return (n / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+async function handle(key, file) {
+  const pv = document.getElementById('p' + key);
+  const meta = document.getElementById('m' + key);
+  pv.innerHTML = '<div class="ph">读取中…</div>';
+  meta.innerHTML = '';
+
+  // 不再在手机上压缩：安卓 QQ/UC 等 X5 内核在大图上做 canvas 导出会静默失败或超时，
+  // 这是之前"图片读取失败"的根因。原图直接上传，服务端会按 max-side 缩放后再检测。
+  if (file.size > 14 * 1024 * 1024) {
+    pv.innerHTML = '<div class="ph"><b>图片过大</b>超过 14 MB，服务端无法接收<br>请重拍，或把相机分辨率调低</div>';
+    meta.innerHTML = '<span class="chip bad">未采用</span><span class="chip">' + fmtSize(file.size) + '</span>';
+    toast('图片过大，请重拍');
+    return;
+  }
+
+  // HEIC/HEIF：安卓「高效照片」、部分相册导出都是这个格式。浏览器和后端都解不了，
+  // 先转成 JPEG 再走后续流程（解码器按需懒加载，不用 HEIC 的机型不下载这 1.3MB）。
+  let converted = '';
+  const kind = await sniffKind(file);
+  if (kind === 'HEIC') {
+    pv.innerHTML = '<div class="ph"><b>正在转换 HEIC 照片…</b>'
+      + '<br><i style="font-style:normal;color:#94a3b8">首次需加载解码器，稍等几秒</i></div>';
+    try {
+      file = await convertHeic(file);
+      converted = 'HEIC→JPEG';
+    } catch (e) {
+      pv.innerHTML = '<div class="ph"><b>HEIC 转换失败</b>'
+        + '<br><i style="font-style:normal;color:#94a3b8">' + escapeHtml((e && e.message) || '未知错误')
+        + '</i><br>请改用上方<b>拍照</b>按钮</div>';
+      meta.innerHTML = '<span class="chip bad">HEIC 未转换</span>';
+      toast('HEIC 转换失败，请改用拍照');
+      return;
+    }
+  } else if (kind === 'AVIF') {
+    pv.innerHTML = '<div class="ph"><b>暂不支持 AVIF 格式</b><br>请改用上方<b>拍照</b>按钮</div>';
+    meta.innerHTML = '<span class="chip bad">AVIF</span>';
+    toast('暂不支持 AVIF，请拍照');
+    return;
+  }
+
+  state['file' + key] = file;
+
+  let dims = '';
+  try {
+    const img = await previewImage(file);
+    dims = img.naturalWidth + '×' + img.naturalHeight;
+    pv.innerHTML = '';
+    pv.appendChild(img);
+  } catch (e) {
+    // 预览失败不影响核验：原图照样能传，由服务端解码
+    pv.innerHTML = '<div class="ph"><b>无法预览</b>图片仍会正常上传，可直接点核验'
+      + '<br><i style="font-style:normal;color:#94a3b8">' + escapeHtml((e && e.message) || '解码失败') + '</i></div>';
+  }
+
+  const ext = ((file.name || '').split('.').pop() || '').toLowerCase();
+  const odd = ext && ['jpg', 'jpeg', 'png', 'webp'].indexOf(ext) < 0;
+  meta.innerHTML =
+    (dims ? '<span class="chip ok">已就绪 <b>' + dims + '</b></span>' : '<span class="chip">原图</span>')
+    + '<span class="chip">' + fmtSize(file.size) + '</span>'
+    + '<span class="chip">' + escapeHtml(file.name || '无名文件') + '</span>'
+    + (converted ? '<span class="chip ok">' + converted + '</span>' : '')
+    + (odd ? '<span class="chip bad">' + escapeHtml(ext.toUpperCase()) + '</span>' : '');
+
+  document.getElementById('i' + key).classList.add('done');
+  els.res.className = 'res';
+  sync();
+}
+
+/** 只读前 12 字节判断真实格式：手机浏览器给的 file.type 经常是空的或 octet-stream。 */
+function sniffKind(file) {
+  return new Promise(resolve => {
+    try {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const b = new Uint8Array(reader.result || []);
+        if (b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return resolve('JPEG');
+        if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E) return resolve('PNG');
+        if (b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45) return resolve('WEBP');
+        if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return resolve('GIF');
+        if (b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
+          let brand = '';
+          for (let i = 8; i < 12; i++) brand += String.fromCharCode(b[i]);
+          brand = brand.toLowerCase();
+          if (/^(heic|heix|hevc|hevx|heim|heis|mif1|msf1)/.test(brand)) return resolve('HEIC');
+          if (/^(avif|avis)/.test(brand)) return resolve('AVIF');
+        }
+        resolve('OTHER');
+      };
+      reader.onerror = () => resolve('OTHER');
+      reader.readAsArrayBuffer(file.slice(0, 12));
+    } catch (e) {
+      resolve('OTHER');
+    }
+  });
+}
+
+/** 懒加载 heic2any（MIT，约 1.3MB，内含 libheif 的 JS 版）。 */
+function loadHeicLib() {
+  if (window.heic2any) return Promise.resolve();
+  if (window.__heicLoading) return window.__heicLoading;
+  window.__heicLoading = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'vendor/heic2any.min.js';
+    s.onload = () => window.heic2any ? resolve() : reject(new Error('解码器加载异常'));
+    s.onerror = () => reject(new Error('解码器下载失败，请检查网络'));
+    document.head.appendChild(s);
+  });
+  return window.__heicLoading;
+}
+
+async function convertHeic(file) {
+  await loadHeicLib();
+  const out = await Promise.race([
+    window.heic2any({ blob: file, toType: 'image/jpeg', quality: 0.92 }),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('转换超时（超过 25 秒）')), 25000))
+  ]);
+  const blob = Array.isArray(out) ? out[0] : out;
+  if (!blob || !blob.size) throw new Error('转换结果为空');
+  const name = ((file.name || 'photo').replace(/\.[^.]+$/, '') || 'photo') + '.jpg';
+  return new File([blob], name, { type: 'image/jpeg' });
+}
+
+/** 生成用于展示的 <img>：先试 blob URL（省内存），失败再退回 data URL（X5 兼容路径）。 */
+async function previewImage(file) {
+  let objUrl = null;
+  try {
+    objUrl = URL.createObjectURL(file);
+    return await loadOnce(objUrl, 8000);
+  } catch (e) {
+    const dataUrl = await readAsDataURL(file);
+    return await loadOnce(dataUrl, 15000);
+  } finally {
+    if (objUrl) setTimeout(() => { try { URL.revokeObjectURL(objUrl); } catch (e) { /* ignore */ } }, 6000);
+  }
+}
+
+function loadOnce(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    let done = false;
+    const finish = (fn, arg) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      fn(arg);
+    };
+    const timer = setTimeout(() => finish(reject, new Error('解码超时')), timeoutMs);
+    img.onload = () => finish(resolve, img);
+    img.onerror = () => finish(reject, new Error('图片解码失败'));
+    img.src = url;
+  });
+}
+
+function readAsDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    let done = false;
+    const finish = (fn, arg) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      fn(arg);
+    };
+    const timer = setTimeout(() => finish(reject, new Error('文件读取超时')), 20000);
+    reader.onload = () => finish(resolve, reader.result);
+    reader.onerror = () => finish(reject, new Error('文件读取失败'));
+    try {
+      reader.readAsDataURL(file);
+    } catch (e) {
+      finish(reject, new Error('无法读取文件'));
+    }
+  });
+}
+
+function sync() {
+  const ok = !!(state.file1 && state.file2) && !state.busy;
+  els.go.disabled = !ok;
+  els.go.textContent = state.busy ? '' : '开始核验';
+  if (state.busy) els.go.innerHTML = '<span class="loading"></span>核验中…';
+}
+
+/* ---------- 核验 ---------- */
+els.go.addEventListener('click', async () => {
+  if (!state.file1 || !state.file2 || state.busy) return;
+  state.busy = true;
+  sync();
+  els.res.className = 'res';
+  try {
+    const fd = new FormData();
+    fd.append('file1', state.file1, state.file1.name || 'base.jpg');
+    fd.append('file2', state.file2, state.file2.name || 'probe.jpg');
+    const t0 = Date.now();
+    const resp = await fetch('/api/face/compare', { method: 'POST', body: fd });
+    const netMs = Date.now() - t0;
+    // 服务端理论上都返回 JSON；若被容器直接拦截（如请求体超限）会返回 HTML，单独给出状态码
+    let json = null;
+    const ct = resp.headers.get('content-type') || '';
+    if (ct.indexOf('json') >= 0) {
+      try { json = await resp.json(); } catch (e) { json = null; }
+    }
+    if (!json) {
+      json = { code: resp.status || -1, msg: '服务端返回 HTTP ' + resp.status + '（非 JSON）' };
+    }
+    if (json.code !== 0) {
+      toast(json.msg || '核验失败');
+      const badImage = json.code === 400 || json.code === 413;
+      els.res.innerHTML = `<div class="res-card fail">
+        <div class="verdict">${badImage ? '这张图读不了' : '核验失败'}</div>
+        <div class="score-note">${escapeHtml(json.msg || '请重试')}</div>
+        ${badImage ? '<div class="score-note" style="margin-top:8px">相册里如果是「高效照片 / HEIC」，'
+          + '换用上方<b>拍照</b>按钮重拍一张即可</div>' : ''}
+      </div>`;
+      els.res.className = 'res show';
+    } else {
+      render(json.data, netMs);
+      window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+    }
+  } catch (e) {
+    const msg = (e && e.message) || '';
+    toast('上传失败：' + (msg || '请检查是否还在同一 WiFi'));
+    els.res.innerHTML = `<div class="res-card fail"><div class="verdict">上传失败</div>
+      <div class="score-note">${escapeHtml(msg || '连接中断，请确认手机和电脑在同一 WiFi')}</div></div>`;
+    els.res.className = 'res show';
+  } finally {
+    state.busy = false;
+    sync();
+  }
+});
+
+function render(d, netMs) {
+  const pct = Math.max(0, Math.min(1, d.cosine)) * 100;
+  const mark = Math.max(0, Math.min(1, d.threshold)) * 100;
+  const L = d.left.liveness || {};
+  const R = d.right.liveness || {};
+  const matched = d.matchPass !== undefined ? d.matchPass : d.pass;
+  const alive = d.livenessPass !== undefined ? d.livenessPass : true;
+
+  els.res.className = 'res show';
+  els.res.innerHTML = `
+    <div class="res-card ${d.pass ? 'pass' : 'fail'}">
+      <div class="score">${d.cosine.toFixed(3)}</div>
+      <div class="verdict">${escapeHtml(d.conclusion)}</div>
+      <div class="score-note">余弦相似度 · 判定阈值 ${d.threshold}</div>
+
+      <div class="gauge">
+        <div class="gauge-fill" style="width:${pct}%"></div>
+        <div class="gauge-mark" style="left:${mark}%"></div>
+      </div>
+      <div class="gauge-labels"><span>0 完全不同</span><span>1 完全一致</span></div>
+
+      <div class="checks">
+        <div class="check ${matched ? 'ok' : 'bad'}">
+          <div class="k">人脸比对</div>
+          <div class="v">${matched ? '同一人' : '不是同一人'}</div>
+        </div>
+        <div class="check ${alive ? 'ok' : 'bad'}">
+          <div class="k">活体检测</div>
+          <div class="v">${alive ? '真人' : labelCn(R.label)}</div>
+        </div>
+      </div>
+
+      <div class="kv">
+        <div>基准照活体 <b>${L.liveScore != null ? L.liveScore.toFixed(3) : '-'}</b></div>
+        <div>核验照活体 <b>${R.liveScore != null ? R.liveScore.toFixed(3) : '-'}</b></div>
+        <div>余弦距离 <b>${d.distance.toFixed(4)}</b></div>
+        <div>服务耗时 <b>${d.costMs} ms</b></div>
+        <div>人脸数 <b>${d.left.faceCount} / ${d.right.faceCount}</b></div>
+        <div>网络往返 <b>${netMs} ms</b></div>
+      </div>
+    </div>`;
+
+  const q = (d.right.quality && d.right.quality.warnings) || [];
+  if (q.length) {
+    els.res.insertAdjacentHTML('beforeend',
+      `<div class="warn-line" style="padding:8px 4px 0">核验照质量提示：${q.map(escapeHtml).join('；')}</div>`);
+  }
+  if (!alive && R.reason) {
+    els.res.insertAdjacentHTML('beforeend',
+      `<div class="warn-line" style="padding:6px 4px 0">活体判定依据：${escapeHtml(R.reason)}</div>`);
+  }
+}
+
+function labelCn(label) {
+  const m = { LIVE: '真人', PRINT_ATTACK: '照片翻拍', REPLAY_ATTACK: '屏幕翻拍', SPOOF: '攻击' };
+  return m[label] || '疑似攻击';
+}
+
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+let toastTimer;
+function toast(msg) {
+  els.toast.textContent = msg;
+  els.toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => els.toast.classList.remove('show'), 2400);
+}
+</script>
+</body>
+</html>

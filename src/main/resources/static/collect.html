@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<title>校准样本采集</title>
+<link rel="stylesheet" href="vendor/face-common.css">
+<style>
+  .count-bar { display:flex; align-items:center; gap:10px; margin-top:10px; }
+  .bar { flex:1; height:8px; background:#e2e8f0; border-radius:99px; overflow:hidden; }
+  .bar > i { display:block; height:100%; width:0; background:#2563eb; border-radius:99px; transition:width .25s; }
+  .bar.full > i { background:#16a34a; }
+  .count-num { font-size:13px; color:#475569; font-variant-numeric:tabular-nums; }
+  .big { font-size:15px; }
+  .shots { display:grid; grid-template-columns:repeat(auto-fill,minmax(84px,1fr)); gap:8px; margin-top:10px; }
+  .shot { aspect-ratio:1; border-radius:10px; background:#f1f5f9 center/cover no-repeat; border:1px solid #e2e8f0; }
+  .shot.new { animation:pop .35s ease; }
+  @keyframes pop { from { transform:scale(.85); opacity:0 } to { transform:scale(1); opacity:1 } }
+  .plist { display:flex; flex-direction:column; gap:8px; margin-top:8px; }
+  .prow { display:flex; align-items:center; gap:10px; font-size:13px; }
+  .prow b { flex:none; min-width:74px; }
+  .prow .bar { height:6px; }
+  .tip { font-size:12px; color:#64748b; line-height:1.6; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>校准样本采集 <span class="tag" id="engTag"><span class="dot"></span>检测中</span></h1>
+    <div class="sub">只存原图、不建档。拍完直接进 <code>校准样本/编号/</code>，跑校准不用再整理</div>
+    <nav class="nav">
+      <a href="collect.html" class="on">采集</a>
+      <a href="enroll.html">建档</a>
+      <a href="verify.html">核验</a>
+      <a href="worker.html">护工</a>
+    </nav>
+  </header>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="idx">1</div>
+      <div>
+        <div class="card-title">这是谁</div>
+        <div class="card-hint">填姓名或编号，同一个人始终填一样的</div>
+      </div>
+    </div>
+    <div class="field">
+      <label>姓名 / 编号 <b>*</b></label>
+      <input class="input" id="who" placeholder="张三 / P02 / GH018" autocomplete="off">
+    </div>
+    <div class="count-bar">
+      <span class="count-num" id="num">0 / 5 张</span>
+      <span class="bar" id="bar"><i></i></span>
+    </div>
+    <div class="shots" id="shots"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="idx">2</div>
+      <div>
+        <div class="card-title">拍照</div>
+        <div class="card-hint">同一个人的照片，尽量换条件拍</div>
+      </div>
+    </div>
+    <div class="tip" id="hint">
+      建议每人 5 张：<b>正脸</b>、<b>微侧</b>、<b>戴眼镜</b>、<b>暗光</b>、<b>稍远</b>。
+      只有变化多，算出来的阈值才能扛住真实场景。
+    </div>
+    <div class="acts" style="margin-top:12px">
+      <button class="btn primary big" id="btnCam">拍照上传</button>
+      <button class="btn ghost" id="btnGal">相册</button>
+    </div>
+    <div class="meta" id="fileMeta"></div>
+  </section>
+
+  <section class="res" id="res"></section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="idx" style="background:#64748b">i</div>
+      <div>
+        <div class="card-title">全体进度</div>
+        <div class="card-hint">建议 ≥20 人，每人 ≥5 张</div>
+      </div>
+    </div>
+    <div id="progBody" class="empty">读取中…</div>
+    <button class="btn ghost" id="btnRefresh" style="margin-top:12px;width:100%">刷新进度</button>
+  </section>
+
+  <div class="note">
+    <b>这些照片是敏感个人信息。</b>只用于内部阈值校准，不要外传、不要进 git。
+    采集完后执行 <code>DELETE /api/face/mp/samples</code> 或手工删除 <code>校准样本/</code>，
+    并把 <code>application.yml</code> 里的 <code>face.mp.sample-dir</code> 置空。
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<input type="file" id="inCam" class="hidden-file" accept="image/*" capture="environment">
+<input type="file" id="inGal" class="hidden-file" accept="image/*">
+
+<script src="vendor/face-common.js"></script>
+<script>
+(function () {
+  'use strict';
+  var TARGET = 5;
+  var $ = function (id) { return document.getElementById(id); };
+  var busy = false;
+
+  // 记住上次填的人名：连拍 5 张不用反复输入
+  try {
+    var last = localStorage.getItem('ltci.collect.who');
+    if (last) $('who').value = last;
+  } catch (e) {}
+
+  $('who').addEventListener('input', function () {
+    try { localStorage.setItem('ltci.collect.who', $('who').value.trim()); } catch (e) {}
+    refreshCount();
+  });
+
+  FaceUI.getJSON('/api/face/info').then(function (r) {
+    var d = r && r.data;
+    if (d && d.ready) {
+      $('engTag').className = 'tag ok';
+      $('engTag').innerHTML = '<span class="dot"></span>' + d.engine;
+    }
+  }).catch(function () {});
+
+  function refreshCount() {
+    var who = $('who').value.trim();
+    if (!who) { setBar(0); $('shots').innerHTML = ''; return; }
+    FaceUI.getJSON('/api/face/mp/progress').then(function (r) {
+      var list = (r && r.data && r.data.people) || [];
+      var mine = null;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === who) { mine = list[i]; break; }
+      }
+      setBar(mine ? mine.files : 0);
+    }).catch(function () {});
+  }
+
+  function setBar(n) {
+    $('num').textContent = n + ' / ' + TARGET + ' 张';
+    var bar = $('bar');
+    bar.firstElementChild.style.width = Math.min(100, (n / TARGET) * 100) + '%';
+    bar.className = 'bar' + (n >= TARGET ? ' full' : '');
+  }
+
+  function upload(file) {
+    var who = $('who').value.trim();
+    if (!who) { FaceUI.toast('请先填姓名或编号'); return; }
+    if (busy) return;
+    busy = true;
+    $('btnCam').disabled = true;
+    $('btnGal').disabled = true;
+    $('fileMeta').textContent = '上传中…';
+
+    var fd = new FormData();
+    fd.append('file', file, file.name || 'sample.jpg');
+    fd.append('userId', who);
+    fd.append('pose', 'front');
+
+    FaceUI.postForm('/api/face/mp/sample', fd, 60000).then(function (json) {
+      if (!json || json.code !== 200) {
+        showResult('fail', '提交失败', (json && json.msg) || '服务端没有返回有效结果');
+        return;
+      }
+      var d = json.data || {};
+      if (d.pass) {
+        var n = d.savedCount || 0;
+        setBar(n);
+        var s = document.createElement('div');
+        s.className = 'shot new';
+        try { s.style.backgroundImage = 'url(' + URL.createObjectURL(file) + ')'; } catch (e) {}
+        $('shots').appendChild(s);
+        $('fileMeta').textContent = '已存 ' + (d.samplePath || '');
+        FaceUI.toast(n >= TARGET ? who + ' 够了（' + n + ' 张）' : who + ' 第 ' + n + ' 张');
+        if (n >= TARGET) {
+          showResult('pass', who + ' 已采满 ' + n + ' 张', '换下一个人：改掉上面的名字继续拍。');
+        } else {
+          $('res').className = 'res';
+        }
+        refreshProgress();
+      } else {
+        $('fileMeta').textContent = '';
+        showResult('fail', '没存进去', (d.reason || '未通过') + '　已存的不会丢，重拍一次即可。');
+        FaceUI.toast(d.reason || '没通过');
+      }
+    })['catch'](function (e) {
+      $('fileMeta').textContent = '';
+      showResult('fail', '上传失败', (e && e.message) || '请检查手机和电脑是否在同一 Wi-Fi');
+      FaceUI.toast((e && e.message) || '上传失败');
+    })['catch'](function () {}).then(function () {
+      busy = false;
+      $('btnCam').disabled = false;
+      $('btnGal').disabled = false;
+    });
+  }
+
+  function showResult(kind, verdict, note) {
+    $('res').className = 'res show';
+    $('res').innerHTML = '<div class="res-card ' + kind + '">'
+      + '<div class="verdict">' + FaceUI.escapeHtml(verdict) + '</div>'
+      + '<div class="score-note">' + FaceUI.escapeHtml(note) + '</div></div>';
+  }
+
+  function refreshProgress() {
+    FaceUI.getJSON('/api/face/mp/progress').then(function (r) {
+      var d = (r && r.data) || {};
+      var list = d.people || [];
+      if (!d.enabled) { $('progBody').textContent = d.hint || '样本存档未开启'; return; }
+      if (!list.length) { $('progBody').textContent = '还没有任何人'; return; }
+      var okPeople = 0;
+      var html = '<div class="plist">';
+      for (var i = 0; i < list.length; i++) {
+        var p = list[i];
+        var n = p.files || 0;
+        var full = n >= TARGET;
+        if (full) okPeople++;
+        html += '<div class="prow"><b>' + p.id + '</b>'
+              + '<span class="bar' + (full ? ' full' : '') + '"><i style="width:'
+              + Math.min(100, (n / TARGET) * 100) + '%"></i></span>'
+              + '<span class="count-num">' + n + '</span></div>';
+      }
+      html += '</div>';
+      html += '<div class="meta" style="margin-top:10px">'
+            + list.length + ' 人，其中 ' + okPeople + ' 人已满 ' + TARGET + ' 张；'
+            + '校准要求 ≥20 人 / ≥100 对，差得越多结论越不可信</div>';
+      $('progBody').className = '';
+      $('progBody').innerHTML = html;
+    }).catch(function (e) {
+      $('progBody').textContent = '进度读取失败：' + ((e && e.message) || '');
+    });
+  }
+
+  $('btnCam').addEventListener('click', function () { $('inCam').click(); });
+  $('btnGal').addEventListener('click', function () { $('inGal').click(); });
+  $('btnRefresh').addEventListener('click', function () { refreshCount(); refreshProgress(); });
+
+  ['inCam', 'inGal'].forEach(function (id) {
+    $(id).addEventListener('change', function (e) {
+      var f = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (f) upload(f);
+    });
+  });
+
+  refreshCount();
+  refreshProgress();
+})();
+</script>
+</body>
+</html>

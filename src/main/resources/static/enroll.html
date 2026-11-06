@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<title>人脸建档 · 采集</title>
+<link rel="stylesheet" href="vendor/face-common.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>人脸建档 <span class="tag" id="engTag"><span class="dot"></span>检测中</span></h1>
+    <div class="sub">采集本人底照并入库。底照是后续所有核验的信任根，只做一次</div>
+        <nav class="nav">
+      <a href="assessor.html">评估</a>
+      <a href="worker.html">护工</a>
+      <a href="verify.html">核验</a>
+      <a href="enroll.html" class="on">建档</a>
+      <a href="video.html">视频</a>
+    </nav>
+  </header>
+
+  <!-- 1 身份 -->
+  <section class="card">
+    <div class="card-head">
+      <div class="idx" id="i1">1</div>
+      <div>
+        <div class="card-title">这是谁</div>
+        <div class="card-hint">编号用于归档，身份决定业务场景</div>
+      </div>
+    </div>
+    <div class="row2">
+      <div class="field">
+        <label>编号 <b>*</b></label>
+        <input class="input" id="userId" placeholder="P01 或工号" autocomplete="off" inputmode="text">
+      </div>
+      <div class="field">
+        <label>身份</label>
+        <select class="select" id="role">
+          <option value="ASSESSOR">评估员</option>
+          <option value="WORKER">护工</option>
+          <option value="INSURED">参保人</option>
+        </select>
+      </div>
+    </div>
+    <div class="field">
+      <label>建档人（谁确认这张照片是本人）</label>
+      <input class="input" id="operator" placeholder="你的姓名，会写进审计留痕" autocomplete="off">
+    </div>
+    <div class="meta" id="whoMeta"></div>
+  </section>
+
+  <!-- 2 照片 -->
+  <section class="card">
+    <div class="card-head">
+      <div class="idx" id="i2">2</div>
+      <div>
+        <div class="card-title">拍照</div>
+        <div class="card-hint">正对镜头、光线充足、只入镜一人；手机拿稳，距离一臂左右</div>
+      </div>
+    </div>
+
+    <div class="preview" id="preview">
+      <div class="ph"><b>尚未拍摄</b>每人只拍一张正脸，重拍会覆盖上一张</div>
+    </div>
+
+    <div class="acts">
+      <button class="btn ghost" id="btnCam">拍照</button>
+      <button class="btn" id="btnGal">相册</button>
+    </div>
+    <div class="meta" id="fileMeta"></div>
+
+    <label class="field" style="margin-top:12px;display:flex;gap:8px;align-items:flex-start;cursor:pointer">
+      <input type="checkbox" id="keepSample" checked style="margin-top:3px;width:16px;height:16px;flex:none">
+      <span style="font-size:12.5px;color:var(--muted);line-height:1.5">
+        同时存档原图（<code style="background:#f1f5f9;padding:1px 4px;border-radius:4px">校准样本/编号/正脸.jpg</code>），
+        用于阈值校准。采集完成后会统一删除
+      </span>
+    </label>
+  </section>
+
+  <button class="btn primary" id="go" disabled>存入底照</button>
+
+  <section class="res" id="res"></section>
+
+  <!-- 采集进度 -->
+  <section class="card" id="progCard" style="margin-top:14px">
+    <div class="card-head">
+      <div class="idx" id="i3" style="background:#64748b">i</div>
+      <div>
+        <div class="card-title">采集进度</div>
+        <div class="card-hint">每人 1 张正脸；库里只存一份特征，多拍一张会覆盖</div>
+      </div>
+    </div>
+    <div id="progBody" class="empty">读取中…</div>
+  </section>
+
+  <div class="note">
+    <b>为什么建档要查活体、卡画质：</b>底照一旦入库就会长期沿用。没查活体，等于允许拿别人的照片注册，
+    后面怎么比都不算数；画质不合格，以后每次核验都过不了，还分不清是模型问题还是这张照片的问题。
+    <div style="margin-top:8px">建档只存 <b>128 维特征向量</b>，不存原图（勾选存档时才临时留一份用于校准）。</div>
+    <div style="margin-top:8px;color:#94a3b8;font-size:11px">v1.5 · 建档 / 核验分离</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- 常驻隐藏 input：iOS/微信里动态创建再 click 会被拦截 -->
+<input type="file" id="inCam" class="hidden-file" accept="image/*" capture="environment">
+<input type="file" id="inGal" class="hidden-file" accept="image/*">
+
+<script src="vendor/face-common.js"></script>
+<script>
+(function () {
+  'use strict';
+  // 每人只采一张正脸：库里一人一份特征，多拍只会覆盖，没必要再分姿态
+  var POSE_CN = { front: '正脸', side: '微侧', glasses: '戴镜', backlight: '逆光', far: '远距' };
+  var POSES = ['front'];
+
+  // 与服务端 application.yml 保持一致，只用于在失败时显示"实测值/门槛"，方便操作者知道差多少
+  var GATE = { faceWidth: 80, brightness: 40, sharpness: 120 };
+
+  var state = { file: null, pose: 'front', busy: false, progress: null };
+
+  var $ = function (id) { return document.getElementById(id); };
+  var res = $('res'), go = $('go');
+
+  /* ---------- 引擎状态 ---------- */
+  FaceUI.getJSON('/api/face/mp/status').then(function (r) {
+    var tag = $('engTag');
+    if (r.code === 200 && r.data.ready) {
+      tag.innerHTML = '<span class="dot"></span>' + (r.data.supportsLiveness ? '引擎就绪' : '无活体模块');
+      if (!r.data.supportsLiveness) tag.className = 'tag off';
+    } else {
+      tag.className = 'tag off';
+      tag.innerHTML = '<span class="dot"></span>引擎未就绪';
+    }
+  })['catch'](function () {
+    $('engTag').className = 'tag off';
+    $('engTag').innerHTML = '<span class="dot"></span>连接失败';
+  });
+
+  /* ---------- 操作人记忆 ---------- */
+  $('operator').value = FaceUI.remember('operator');
+  $('operator').addEventListener('change', function () {
+    FaceUI.remember('operator', this.value.trim());
+  });
+
+  /* ---------- 姿态：已改成单张，保留函数只为兼容调用点 ---------- */
+  function renderPoses() {
+    state.pose = 'front';
+  }
+
+  /* 已拍过的姿态打勾，避免同一个人重复拍同一个角度 */
+  function markDonePoses() {
+    /* 单张采集，进度条已足够表达，不再在按钮上打勾 */
+  }
+
+  /* ---------- 编号变化：查是否已建档 ---------- */
+  var checkTimer = null;
+  $('userId').addEventListener('input', function () {
+    var uid = this.value.trim();
+    clearTimeout(checkTimer);
+    if (!uid) { $('whoMeta').innerHTML = ''; sync(); return; }
+    $('whoMeta').innerHTML = '<span class="chip">查询中…</span>';
+    checkTimer = setTimeout(function () { lookup(uid); }, 400);
+    sync();
+  });
+
+  function lookup(uid) {
+    FaceUI.getJSON('/api/face/mp/status?userId=' + encodeURIComponent(uid)).then(function (r) {
+      if (r.code !== 200) { $('whoMeta').innerHTML = ''; return; }
+      var d = r.data;
+      var html = '';
+      if (d.enrolled) {
+        html += '<span class="chip warn">已有底照 <b>v' + (d.templateVersion || 1) + '</b></span>';
+        if (d.templateAt) html += '<span class="chip">' + FaceUI.escapeHtml(d.templateAt) + '</span>';
+        html += '<span class="chip">再次提交会覆盖为新版本</span>';
+        go.textContent = '更新底照';
+      } else {
+        html += '<span class="chip bad">未建档</span>';
+        html += '<span class="chip">首次提交即为建底照</span>';
+        go.textContent = '存入底照';
+      }
+      html += '<span class="chip">库内共 <b>' + d.templateCount + '</b> 人</span>';
+      $('whoMeta').innerHTML = html;
+    })['catch'](function () {
+      $('whoMeta').innerHTML = '<span class="chip bad">查询失败</span>';
+    });
+    loadProgress();
+  }
+
+  /* ---------- 取图 ---------- */
+  $('btnCam').addEventListener('click', function () { pick('inCam'); });
+  $('btnGal').addEventListener('click', function () { pick('inGal'); });
+
+  function pick(id) {
+    var inp = $(id);
+    inp.value = '';
+    inp.click();
+  }
+
+  ['inCam', 'inGal'].forEach(function (id) {
+    $(id).addEventListener('change', function () {
+      if (this.files && this.files[0]) handle(this.files[0]);
+    });
+  });
+
+  function handle(raw) {
+    var pv = $('preview');
+    var meta = $('fileMeta');
+    pv.innerHTML = '<div class="ph">读取中…</div>';
+    meta.innerHTML = '';
+    state.file = null;
+    sync();
+
+    FaceUI.pickImage(raw, { maxMB: 14 }).then(function (r) {
+      var file = r.file;
+      state.file = file;
+
+      var chips = [];
+      if (r.converted) chips.push('<span class="chip ok">' + r.converted + '</span>');
+      chips.push('<span class="chip">' + FaceUI.fmtSize(file.size) + '</span>');
+
+      return FaceUI.previewImage(file).then(function (img) {
+        pv.innerHTML = '';
+        pv.appendChild(img);
+        var b = document.createElement('div');
+        b.className = 'badge';
+        b.textContent = POSE_CN[state.pose];
+        pv.appendChild(b);
+        chips.unshift('<span class="chip ok">已就绪 <b>' + img.naturalWidth + '×' + img.naturalHeight + '</b></span>');
+      }, function () {
+        pv.innerHTML = '<div class="ph"><b>无法预览</b>图片仍会正常上传</div>';
+      }).then(function () {
+        meta.innerHTML = chips.join('');
+        $('i2').classList.add('done');
+        sync();
+      });
+    })['catch'](function (e) {
+      pv.innerHTML = '<div class="ph"><b>这张用不了</b>' + FaceUI.escapeHtml(e.message || '未知错误') + '</div>';
+      meta.innerHTML = '<span class="chip bad">未采用</span>';
+      FaceUI.toast(e.message || '图片读取失败');
+    });
+  }
+
+  function sync() {
+    var ok = !!(state.file && $('userId').value.trim()) && !state.busy;
+    go.disabled = !ok;
+    if (state.busy) {
+      go.innerHTML = '<span class="loading"></span>处理中…';
+    } else {
+      go.textContent = go.textContent.indexOf('更新') >= 0 ? '更新底照' : '存入底照';
+    }
+  }
+
+  /* ---------- 提交 ---------- */
+  go.addEventListener('click', function () {
+    if (!state.file || state.busy) return;
+    var uid = $('userId').value.trim();
+    if (!uid) { FaceUI.toast('请先填写编号'); return; }
+
+    var hasTpl = $('whoMeta').textContent.indexOf('已有底照') >= 0;
+    if (hasTpl && !confirm('编号 ' + uid + ' 已有底照，确认用这张覆盖为新版本？\n（旧版本会留在变更记录里，不会丢）')) {
+      return;
+    }
+
+    state.busy = true;
+    sync();
+    res.className = 'res';
+
+    var fd = new FormData();
+    fd.append('file', state.file, state.file.name || 'enroll.jpg');
+    fd.append('userId', uid);
+    fd.append('source', hasTpl ? 'ONSITE' : 'ONSITE');
+    fd.append('operator', $('operator').value.trim());
+    fd.append('pose', state.pose);
+    fd.append('keepSample', $('keepSample').checked ? 'true' : 'false');
+
+    FaceUI.postForm('/api/face/mp/enroll', fd, 60000).then(function (json) {
+      state.busy = false;
+      sync();
+      if (json.code !== 200) {
+        renderError(json.msg || '提交失败');
+        return;
+      }
+      render(json.data);
+      loadProgress();
+    })['catch'](function (e) {
+      state.busy = false;
+      sync();
+      renderError(e.message || '上传失败');
+    });
+  });
+
+  function renderError(msg) {
+    res.innerHTML = '<div class="res-card fail"><div class="verdict">提交失败</div>'
+      + '<div class="score-note">' + FaceUI.escapeHtml(msg) + '</div></div>';
+    res.className = 'res show';
+    FaceUI.toast(msg);
+  }
+
+  function render(d) {
+    var q = d.quality || {};
+    var l = d.liveness || {};
+    var warns = (q.warnings || []).join('、');
+
+    if (!d.pass) {
+      var gate = d.blockedBy === 'LIVENESS' ? '活体未通过'
+        : d.blockedBy === 'QUALITY' ? '画质不合格' : '未通过';
+      var tip = d.blockedBy === 'LIVENESS'
+        ? '底照必须本人现场拍摄。如果确实是本人，请换个光线好、没有屏幕直射的位置重拍。'
+        : '请靠近一些、让脸占画面更多，避开逆光和顶光后重拍。';
+      // 把实测值和门槛一起显示，操作者才知道该靠近多少、补多少光，而不是反复瞎试
+      var nums = [];
+      if (q.faceWidth != null) nums.push('脸宽 ' + Math.round(q.faceWidth) + '/' + GATE.faceWidth + 'px');
+      if (q.brightness != null) nums.push('亮度 ' + Math.round(q.brightness) + '/' + GATE.brightness);
+      if (q.sharpness != null) nums.push('清晰度 ' + Math.round(q.sharpness) + '/' + GATE.sharpness);
+      res.innerHTML = '<div class="res-card fail">'
+        + '<div class="verdict">' + gate + '</div>'
+        + '<div class="body-text">' + FaceUI.escapeHtml(d.reason || '') + '</div>'
+        + '<div class="score-note" style="margin-top:10px">' + tip + '</div>'
+        + (nums.length ? '<div class="score-note">实测：' + nums.join(' · ') + '</div>' : '')
+        + (warns ? '<div class="score-note">画质：' + FaceUI.escapeHtml(warns) + '</div>' : '')
+        + '</div>';
+      res.className = 'res show';
+      FaceUI.toast(gate);
+      return;
+    }
+
+    res.innerHTML = '<div class="res-card pass">'
+      + '<div class="score">v' + d.version + '</div>'
+      + '<div class="verdict">' + FaceUI.escapeHtml(d.reason || '建档成功') + '</div>'
+      + '<div class="score-note">编号 ' + FaceUI.escapeHtml(d.userId) + ' · ' + FaceUI.escapeHtml(d.createdAt || '') + '</div>'
+      + '<div class="kv">'
+      + '<div>底照来源 <b>' + srcCn(d.source) + '</b></div>'
+      + '<div>建档人 <b>' + FaceUI.escapeHtml(d.operator || '-') + '</b></div>'
+      + '<div>画质 <b>' + (q.acceptable ? '合格' : '偏低') + '</b></div>'
+      + '<div>活体分 <b>' + (l.liveScore != null ? l.liveScore.toFixed(3) : '-') + '</b></div>'
+      + '<div>耗时 <b>' + (d.costMs || '-') + ' ms</b></div>'
+      + '</div>'
+      + '</div>';
+    res.className = 'res show';
+
+    // 每人只有一张，存完直接清空换人
+    advancePose();
+  }
+
+  /** 单张采集：存入成功就直接清空，提示换下一个人。 */
+  function advancePose() {
+    var uid = $('userId').value.trim();
+
+    state.file = null;
+    state.pose = 'front';
+    $('fileMeta').innerHTML = '';
+    $('preview').innerHTML = '<div class="ph"><b>' + (uid || '本张') + ' 已建档</b>换下一个编号继续</div>';
+    FaceUI.toast('已存入，换下一个人');
+    $('userId').value = '';
+    $('whoMeta').innerHTML = '';
+    $('go').disabled = true;
+    loadProgress();
+  }
+
+  function srcCn(s) {
+    return ({ ONSITE: '现场采集', REMOTE: '远程收照', ID_CARD: '证件照', UNKNOWN: '未记录' })[s] || s || '-';
+  }
+
+  /* ---------- 采集进度 ---------- */
+  function loadProgress() {
+    FaceUI.getJSON('/api/face/mp/progress').then(function (r) {
+      if (r.code !== 200) return;
+      state.progress = r.data;
+      renderProgress(r.data);
+      markDonePoses();
+    })['catch'](function () { /* 进度读不到不影响建档 */ });
+  }
+
+  function renderProgress(d) {
+    var box = $('progBody');
+    if (!d.enabled) {
+      box.className = 'empty';
+      box.innerHTML = '未开启样本存档，原图不落盘。<br>如需跑阈值校准，请在 application.yml 配置 <code>face.mp.sample-dir</code>。';
+      return;
+    }
+    if (!d.people || !d.people.length) {
+      box.className = 'empty';
+      box.innerHTML = '还没有采集记录。按编号建档并勾选存档后，这里会显示每人拍了几种姿态。';
+      return;
+    }
+    box.className = '';
+    var need = (d.posesRequired || POSES).length;
+    var html = '<div style="font-size:12.5px;color:var(--muted);margin-bottom:9px">'
+      + '共 <b style="color:var(--text)">' + d.peopleCount + '</b> 人，目标 7~15 人</div>';
+    d.people.forEach(function (p) {
+      var full = p.count >= need;
+      var legacy = !p.count && p.files > 0;
+      // 进度条按目录里的实际图片数算（历史数据也算进展），文字才区分是不是规范命名的姿态
+      var pct = Math.round(Math.min(1, Math.max(p.count, p.files) / need) * 100);
+      var right;
+      if (full) {
+        right = '<span style="color:var(--green)">' + p.count + '/' + need + ' 完成</span>';
+      } else if (legacy) {
+        right = '<span style="color:var(--amber)">历史 ' + p.files + ' 张（非规范命名）</span>';
+      } else {
+        right = '<span style="color:var(--muted)">' + p.count + '/' + need + ' 缺 '
+          + p.missing.map(function (m) { return POSE_CN[m] || m; }).join('、') + '</span>';
+      }
+      html += '<div style="margin-bottom:11px">'
+        + '<div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:3px">'
+        + '<b>' + FaceUI.escapeHtml(p.id) + '</b>' + right
+        + '</div>'
+        + '<div class="bar"><i style="width:' + pct + '%;background:'
+        + (full ? 'var(--green)' : legacy ? 'var(--amber)' : 'var(--blue)') + '"></i></div>'
+        + '</div>';
+    });
+    html += '<div style="margin-top:12px;display:flex;gap:8px">'
+      + '<button class="btn sm" id="btnRefresh">刷新</button>'
+      + '<button class="btn sm danger" id="btnPurge">清空全部样本</button>'
+      + '</div>';
+    box.innerHTML = html;
+
+    var rf = $('btnRefresh');
+    if (rf) rf.addEventListener('click', loadProgress);
+    var pg = $('btnPurge');
+    if (pg) pg.addEventListener('click', function () {
+      if (!confirm('删除所有已采集的人脸原图？\n特征向量不会删，只是校准样本没了。')) return;
+      fetch('/api/face/mp/samples', { method: 'DELETE' })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          FaceUI.toast(j.data ? '已删除 ' + j.data.deleted + ' 个文件' : '已清空');
+          loadProgress();
+        })['catch'](function () { FaceUI.toast('删除失败'); });
+    });
+  }
+
+  /* ---------- 启动 ---------- */
+  renderPoses();
+  loadProgress();
+})();
+</script>
+</body>
+</html>

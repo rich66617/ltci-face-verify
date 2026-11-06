@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<title>护工到岗核验</title>
+<link rel="stylesheet" href="vendor/face-common.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>护工到岗核验 <span class="tag" id="engTag"><span class="dot"></span>检测中</span></h1>
+    <div class="sub">上门服务前拍一张，确认真的是本人到岗；结果自动留痕到服务工单</div>
+        <nav class="nav">
+      <a href="assessor.html">评估</a>
+      <a href="worker.html" class="on">护工</a>
+      <a href="verify.html">核验</a>
+      <a href="enroll.html">建档</a>
+      <a href="video.html">视频</a>
+    </nav>
+  </header>
+
+  <!-- 1 身份与工单 -->
+  <section class="card">
+    <div class="card-head">
+      <div class="idx" id="i1">1</div>
+      <div>
+        <div class="card-title">工号与服务工单</div>
+        <div class="card-hint">工单号必填，否则事后无法证明这次核验对应哪一单</div>
+      </div>
+    </div>
+    <div class="row2">
+      <div class="field">
+        <label>护工工号 <b>*</b></label>
+        <input class="input" id="userId" placeholder="如 HG001" autocomplete="off">
+      </div>
+      <div class="field">
+        <label>服务工单号 <b>*</b></label>
+        <input class="input" id="bizId" placeholder="如 GD20261029001" autocomplete="off">
+      </div>
+    </div>
+    <div class="meta" id="whoMeta"></div>
+  </section>
+
+  <!-- 2 拍照 -->
+  <section class="card">
+    <div class="card-head">
+      <div class="idx" id="i2">2</div>
+      <div>
+        <div class="card-title">现场拍照</div>
+        <div class="card-hint">摘掉口罩、正对镜头；拍 1 张即可，拍满 3 张更稳</div>
+      </div>
+    </div>
+
+    <div class="thumbs" id="thumbs"></div>
+    <div class="warn-line" id="frameHint" style="display:none"></div>
+
+    <div class="acts" style="margin-top:12px">
+      <button class="btn primary" id="btnShot" style="padding:12px;font-size:15px">拍照</button>
+    </div>
+    <div class="meta" id="fileMeta"></div>
+  </section>
+
+  <button class="btn primary" id="go" disabled>开始核验</button>
+
+  <section class="res" id="res"></section>
+
+  <div class="note">
+    <b>这条链路只核护工本人。</b>底照由后台统一建档（入职时采集或人事照片导入），
+    核验时现场拍 1~3 帧，与底照比对 + 静默活体判定，结论写进服务工单。
+    <div style="margin-top:8px">活体只防照片翻拍，<span class="amber">不覆盖 3D 面具与深度伪造</span>。</div>
+    <div style="margin-top:8px;color:#94a3b8;font-size:11px">v1.0 · 护工端（scene=WORKER）</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<input type="file" id="inCam" class="hidden-file" accept="image/*" capture="environment">
+
+<script src="vendor/face-common.js"></script>
+<script>
+(function () {
+  'use strict';
+  var MAX_FRAMES = 3;
+  var SCENE = 'WORKER';   // 护工端固定，页面不给选，避免选错场景导致留痕串台
+  var state = { frames: [], busy: false };
+
+  var $ = function (id) { return document.getElementById(id); };
+  var res = $('res'), go = $('go');
+
+  /* ---------- 引擎自检 ---------- */
+  FaceUI.getJSON('/api/face/mp/status').then(function (r) {
+    var tag = $('engTag');
+    if (r.code === 200 && r.data.ready) {
+      tag.innerHTML = '<span class="dot"></span>引擎就绪';
+    } else {
+      tag.className = 'tag off';
+      tag.innerHTML = '<span class="dot"></span>引擎未就绪';
+    }
+  })['catch'](function () {
+    $('engTag').className = 'tag off';
+    $('engTag').innerHTML = '<span class="dot"></span>连接失败';
+  });
+
+  /* ---------- 工号变化：查是否已建档 ---------- */
+  var t = null;
+  $('userId').addEventListener('input', function () {
+    var uid = this.value.trim().toUpperCase();
+    clearTimeout(t);
+    sync();
+    if (!uid) { $('whoMeta').innerHTML = ''; return; }
+    $('whoMeta').innerHTML = '<span class="chip">查询中…</span>';
+    t = setTimeout(function () { lookup(uid); }, 400);
+  });
+
+  function lookup(uid) {
+    FaceUI.getJSON('/api/face/mp/status?userId=' + encodeURIComponent(uid)).then(function (r) {
+      if (r.code !== 200) return;
+      var d = r.data;
+      if (d.enrolled) {
+        $('whoMeta').innerHTML = '<span class="chip ok">已建档 <b>v' + (d.templateVersion || 1) + '</b></span>'
+          + (d.templateAt ? '<span class="chip">底照 ' + FaceUI.escapeHtml(d.templateAt) + '</span>' : '');
+      } else {
+        $('whoMeta').innerHTML = '<span class="chip bad">该工号未建档</span>'
+          + '<span class="chip">请先由管理员采集底照</span>';
+      }
+    })['catch'](function () {
+      $('whoMeta').innerHTML = '<span class="chip bad">查询失败</span>';
+    });
+  }
+
+  /* ---------- 多帧槽位 ---------- */
+  function renderThumbs() {
+    var box = $('thumbs');
+    box.innerHTML = '';
+    for (var i = 0; i < MAX_FRAMES; i++) {
+      (function (idx) {
+        var f = state.frames[idx];
+        var d = document.createElement('div');
+        d.className = 'thumb' + (f ? ' filled' : '');
+        if (f) {
+          FaceUI.previewImage(f).then(function (img) {
+            d.innerHTML = '';
+            d.appendChild(img);
+            var x = document.createElement('button');
+            x.className = 'x';
+            x.textContent = '×';
+            x.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              state.frames.splice(idx, 1);
+              renderThumbs();
+              sync();
+            });
+            d.appendChild(x);
+          })['catch'](function () {
+            d.innerHTML = '<div class="num">已拍<br>无法预览</div>';
+          });
+        } else {
+          d.innerHTML = '<div class="num">' + (idx + 1) + '<br>未拍</div>';
+          d.addEventListener('click', function () { pick(); });
+        }
+        box.appendChild(d);
+      })(i);
+    }
+    var hint = $('frameHint');
+    if (state.frames.length > 0 && state.frames.length < MAX_FRAMES) {
+      hint.style.display = 'block';
+      hint.textContent = '已拍 ' + state.frames.length + ' 帧，可以直接核验，也可再补拍到 3 帧';
+    } else {
+      hint.style.display = 'none';
+    }
+  }
+
+  $('btnShot').addEventListener('click', pick);
+
+  function pick() {
+    if (state.frames.length >= MAX_FRAMES) {
+      FaceUI.toast('已满 3 帧，点缩略图上的 × 可删掉重拍');
+      return;
+    }
+    var inp = $('inCam');
+    inp.value = '';
+    inp.click();
+  }
+
+  $('inCam').addEventListener('change', function () {
+    if (this.files && this.files[0]) add(this.files[0]);
+  });
+
+  function add(raw) {
+    var meta = $('fileMeta');
+    meta.innerHTML = '<span class="chip">读取中…</span>';
+    FaceUI.pickImage(raw, { maxMB: 14 }).then(function (r) {
+      state.frames.push(r.file);
+      var chips = ['<span class="chip ok">第 ' + state.frames.length + ' 帧</span>',
+        '<span class="chip">' + FaceUI.fmtSize(r.file.size) + '</span>'];
+      if (r.converted) chips.push('<span class="chip ok">' + r.converted + '</span>');
+      meta.innerHTML = chips.join('');
+      renderThumbs();
+      sync();
+    })['catch'](function (e) {
+      meta.innerHTML = '<span class="chip bad">未采用</span>';
+      FaceUI.toast(e.message || '图片读取失败');
+    });
+  }
+
+  function sync() {
+    var uid = $('userId').value.trim();
+    var biz = $('bizId').value.trim();
+    go.disabled = !(state.frames.length > 0 && uid.length > 0 && biz.length > 0 && !state.busy);
+    if (state.busy) {
+      go.innerHTML = '<span class="loading"></span>核验中…';
+    } else if (!uid) {
+      go.textContent = '请填写工号';
+    } else if (!biz) {
+      go.textContent = '请填写服务工单号';
+    } else if (!state.frames.length) {
+      go.textContent = '请先拍照';
+    } else {
+      go.textContent = '开始核验（' + state.frames.length + ' 帧）';
+    }
+  }
+  $('bizId').addEventListener('input', sync);
+
+  /* ---------- 提交 ---------- */
+  go.addEventListener('click', function () {
+    if (state.busy || !state.frames.length) return;
+    state.busy = true;
+    sync();
+    res.className = 'res';
+
+    var fd = new FormData();
+    fd.append('file', state.frames[0], state.frames[0].name || 'f1.jpg');
+    if (state.frames[1]) fd.append('file2', state.frames[1], state.frames[1].name || 'f2.jpg');
+    if (state.frames[2]) fd.append('file3', state.frames[2], state.frames[2].name || 'f3.jpg');
+    fd.append('userId', $('userId').value.trim().toUpperCase());
+    fd.append('scene', SCENE);
+    fd.append('bizId', $('bizId').value.trim());
+    fd.append('operator', $('userId').value.trim().toUpperCase());
+
+    var t0 = Date.now();
+    FaceUI.postForm('/api/face/mp/verify', fd, 60000).then(function (json) {
+      var netMs = Date.now() - t0;
+      state.busy = false;
+      sync();
+      if (json.code !== 200) { error(json.msg || '核验失败'); return; }
+      render(json.data, netMs);
+      window.scrollTo({ top: res.offsetTop - 20, behavior: 'smooth' });
+    })['catch'](function (e) {
+      state.busy = false;
+      sync();
+      error(e.message || '上传失败');
+    });
+  });
+
+  function error(msg) {
+    res.innerHTML = '<div class="res-card fail"><div class="verdict">核验失败</div>'
+      + '<div class="score-note">' + FaceUI.escapeHtml(msg) + '</div></div>';
+    res.className = 'res show';
+    FaceUI.toast(msg);
+  }
+
+  function render(d, netMs) {
+    if (d.needEnroll) {
+      res.innerHTML = '<div class="res-card info">'
+        + '<div class="verdict">该工号还没有底照</div>'
+        + '<div class="body-text">护工必须先建档，才能核验到岗身份。请联系管理员采集。</div>'
+        + '</div>';
+      res.className = 'res show';
+      return;
+    }
+
+    var pct = d.cosine == null ? 0 : Math.max(0, Math.min(1, d.cosine)) * 100;
+    var mark = Math.max(0, Math.min(1, d.threshold || 0)) * 100;
+    var reason = d.reason || (d.pass ? '核验通过' : '核验不通过');
+
+    // 护工端第一屏只给结论：过 / 不过，以及该怎么做
+    var tip = '';
+    if (!d.pass) {
+      if (!d.livenessPass && !d.matchPass) {
+        tip = '请摘下口罩、正对镜头，确认拍的是本人，然后重拍。';
+      } else if (!d.livenessPass) {
+        tip = '画面疑似翻拍（举照片或对着屏幕）。请直接用手机拍本人，不要拍照片。';
+      } else {
+        tip = '不是同一个人，或光线太暗、脸太小。请在亮处、靠近一些重拍。';
+      }
+    }
+
+    res.innerHTML = '<div class="res-card ' + (d.pass ? 'pass' : 'fail') + '">'
+      + '<div class="verdict" style="font-size:22px">' + FaceUI.escapeHtml(reason) + '</div>'
+      + (d.pass
+        ? '<div class="score-note">已记入工单 ' + FaceUI.escapeHtml($('bizId').value.trim()) + '</div>'
+        : '<div class="body-text" style="margin-top:10px">' + FaceUI.escapeHtml(tip) + '</div>')
+      + '<div class="checks" style="margin-top:14px">'
+      + '<div class="check ' + (d.matchPass ? 'ok' : 'bad') + '"><div class="k">人脸比对</div>'
+      + '<div class="v">' + (d.matchPass ? '同一人' : '不是同一人') + '</div></div>'
+      + '<div class="check ' + (d.livenessPass ? 'ok' : 'bad') + '"><div class="k">活体检测</div>'
+      + '<div class="v">' + (d.livenessPass ? '真人' : '疑似翻拍') + '</div></div>'
+      + '</div>'
+      + '<div class="gauge"><div class="gauge-fill" style="width:' + pct + '%"></div>'
+      + '<div class="gauge-mark" style="left:' + mark + '%"></div></div>'
+      + '<div class="gauge-labels"><span>0 完全不同</span><span>1 完全一致</span></div>'
+      + '<div class="kv">'
+      + '<div>相似度 <b>' + (d.cosine == null ? '—' : d.cosine.toFixed(3)) + ' / ' + d.threshold + '</b></div>'
+      + '<div>帧数 <b>' + d.frameCount + '（有效 ' + d.decodedCount + '）</b></div>'
+      + '<div>服务耗时 <b>' + d.costMs + ' ms</b></div>'
+      + '<div>网络往返 <b>' + netMs + ' ms</b></div>'
+      + '</div>'
+      + '</div>';
+
+    res.className = 'res show';
+
+    // 过了就清空照片，避免护工以为下一单不用重拍
+    if (d.pass) {
+      state.frames = [];
+      renderThumbs();
+      sync();
+    }
+  }
+
+  /* ---------- 启动 ---------- */
+  renderThumbs();
+  sync();
+})();
+</script>
+</body>
+</html>

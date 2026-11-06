@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<title>评估员 / 巡查员签到</title>
+<link rel="stylesheet" href="vendor/face-common.css">
+<style>
+  /* 两个人各拍一张，并排两列放不下预览，所以用上下两块，各自带编号与结论 */
+  .person { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 10px; }
+  .person:last-child { margin-bottom: 0; }
+  .person-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .person-role {
+    font-size: 12px; font-weight: 600; color: #fff; background: var(--blue);
+    padding: 2px 9px; border-radius: 99px;
+  }
+  .person-role.insp { background: #7c3aed; }
+  .person-name { font-size: 13.5px; color: var(--muted); }
+  .shot-row { display: flex; gap: 10px; align-items: stretch; }
+  .shot-box {
+    width: 92px; height: 92px; flex: none; border-radius: 10px; border: 1px dashed var(--line);
+    background: #f8fafc; display: flex; align-items: center; justify-content: center;
+    color: #94a3b8; font-size: 12px; text-align: center; line-height: 1.4; overflow: hidden;
+    cursor: pointer; position: relative;
+  }
+  .shot-box.filled { border-style: solid; background: #fff; }
+  .shot-box img { width: 100%; height: 100%; object-fit: cover; }
+  .shot-box .x {
+    position: absolute; top: 2px; right: 2px; width: 20px; height: 20px; border-radius: 50%;
+    border: 0; background: rgba(15, 23, 42, .65); color: #fff; font-size: 14px; line-height: 18px;
+    padding: 0; cursor: pointer;
+  }
+  .shot-side { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; justify-content: center; }
+  .shot-side .btn { padding: 10px; font-size: 14px; }
+
+  .pair-res { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+  .pair-row {
+    display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: #f8fafc; font-size: 13.5px;
+  }
+  .pair-row.ok { background: #f0fdf4; border-color: #bbf7d0; }
+  .pair-row.bad { background: #fef2f2; border-color: #fecaca; }
+  .pair-row.wait { color: var(--muted); }
+  .pair-row .who { font-weight: 600; }
+  .pair-row .val { margin-left: auto; font-weight: 600; }
+  .pair-row .val.ok { color: #16a34a; }
+  .pair-row .val.bad { color: #dc2626; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>评估员 / 巡查员签到 <span class="tag" id="engTag"><span class="dot"></span>检测中</span></h1>
+    <div class="sub">一次现场评估两人到场：评估员、巡查员各拍一张，各自与本人建档照核验</div>
+    <nav class="nav">
+      <a href="assessor.html" class="on">评估</a>
+      <a href="worker.html">护工</a>
+      <a href="verify.html">核验</a>
+      <a href="enroll.html">建档</a>
+      <a href="video.html">视频</a>
+    </nav>
+  </header>
+
+  <!-- 1 评估单 -->
+  <section class="card">
+    <div class="card-head">
+      <div class="idx" id="i1">1</div>
+      <div>
+        <div class="card-title">评估单号</div>
+        <div class="card-hint">两人的核验绑同一个单号，事后才能证明"这一次评估两个人都在场"</div>
+      </div>
+    </div>
+    <div class="field">
+      <label>评估单号 <b>*</b></label>
+      <input class="input" id="bizId" placeholder="如 PG20261029001" autocomplete="off">
+    </div>
+    <div class="meta" id="bizMeta"></div>
+  </section>
+
+  <!-- 2 两个人 -->
+  <section class="card">
+    <div class="card-head">
+      <div class="idx" id="i2">2</div>
+      <div>
+        <div class="card-title">到场人员</div>
+        <div class="card-hint">各拍一张，正对镜头、摘掉口罩；不是同框合照，是各核各的</div>
+      </div>
+    </div>
+
+    <div class="person">
+      <div class="person-head">
+        <span class="person-role">评估员</span>
+        <span class="person-name" id="evalState">未填写编号</span>
+      </div>
+      <div class="shot-row">
+        <div class="shot-box" id="evalBox"><span>未拍</span></div>
+        <div class="shot-side">
+          <div class="field" style="margin:0">
+            <input class="input" id="evalUid" placeholder="评估员编号，如 PG001" autocomplete="off">
+          </div>
+          <button class="btn primary" id="evalShot">拍照</button>
+        </div>
+      </div>
+      <div class="meta" id="evalMeta"></div>
+    </div>
+
+    <div class="person">
+      <div class="person-head">
+        <span class="person-role insp">巡查员</span>
+        <span class="person-name" id="inspState">未填写编号</span>
+      </div>
+      <div class="shot-row">
+        <div class="shot-box" id="inspBox"><span>未拍</span></div>
+        <div class="shot-side">
+          <div class="field" style="margin:0">
+            <input class="input" id="inspUid" placeholder="巡查员编号，如 XC001" autocomplete="off">
+          </div>
+          <button class="btn primary" id="inspShot">拍照</button>
+        </div>
+      </div>
+      <div class="meta" id="inspMeta"></div>
+    </div>
+
+    <div class="warn-line" id="pairHint" style="display:none"></div>
+  </section>
+
+  <button class="btn primary" id="go" disabled>开始核验</button>
+
+  <section class="res" id="res"></section>
+
+  <div class="note">
+    <b>两人各核一次，不是同框比对。</b>评估员和巡查员共用场景 <code>ASSESSOR</code>，
+    靠编号区分岗位；两次调用绑同一个评估单号，任一人不通过，这次评估的到场记录就不完整。
+    <div style="margin-top:8px">活体只防照片翻拍，<span class="amber">不覆盖 3D 面具与深度伪造</span>。</div>
+    <div style="margin-top:8px;color:#94a3b8;font-size:11px">v1.0 · 评估端（scene=ASSESSOR，两次调用）</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<input type="file" id="inCamEval" class="hidden-file" accept="image/*" capture="environment">
+<input type="file" id="inCamInsp" class="hidden-file" accept="image/*" capture="environment">
+
+<script src="vendor/face-common.js"></script>
+<script>
+(function () {
+  'use strict';
+  var SCENE = 'ASSESSOR';   // 评估员和巡查员共用，页面不给选，避免留痕串场景
+  var state = {
+    eval: { file: null, enrolled: null },
+    insp: { file: null, enrolled: null },
+    busy: false
+  };
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  /* ---------- 引擎自检 ---------- */
+  FaceUI.getJSON('/api/face/mp/status').then(function (r) {
+    var tag = $('engTag');
+    if (r.code === 200 && r.data.ready) {
+      tag.innerHTML = '<span class="dot"></span>引擎就绪';
+    } else {
+      tag.className = 'tag off';
+      tag.innerHTML = '<span class="dot"></span>引擎未就绪';
+    }
+  })['catch'](function () {
+    $('engTag').className = 'tag off';
+    $('engTag').innerHTML = '<span class="dot"></span>连接失败';
+  });
+
+  /* ---------- 编号输入：查建档状态 ---------- */
+  function bindUid(inputId, side, roleName) {
+    var timer = null;
+    $(inputId).addEventListener('input', function () {
+      var uid = this.value.trim().toUpperCase();
+      state[side].enrolled = null;
+      sync();
+      clearTimeout(timer);
+      var label = $(side + 'State');
+      if (!uid) { label.textContent = '未填写编号'; return; }
+      label.innerHTML = '<span class="chip">查询中…</span>';
+      timer = setTimeout(function () {
+        FaceUI.getJSON('/api/face/mp/status?userId=' + encodeURIComponent(uid)).then(function (r) {
+          if (r.code !== 200) return;
+          var d = r.data;
+          state[side].enrolled = !!d.enrolled;
+          label.innerHTML = d.enrolled
+            ? '<span class="chip ok">已建档 v' + (d.templateVersion || 1) + '</span>'
+            : '<span class="chip bad">未建档，不能签到</span>';
+        })['catch'](function () {
+          label.innerHTML = '<span class="chip bad">查询失败</span>';
+        });
+      }, 400);
+    });
+  }
+  bindUid('evalUid', 'eval');
+  bindUid('inspUid', 'insp');
+
+  /* ---------- 单张照片槽位 ---------- */
+  function renderBox(boxId, side) {
+    var box = $(boxId);
+    var f = state[side].file;
+    box.innerHTML = '';
+    if (f) {
+      box.className = 'shot-box filled';
+      FaceUI.previewImage(f).then(function (img) {
+        box.innerHTML = '';
+        box.appendChild(img);
+        var x = document.createElement('button');
+        x.className = 'x';
+        x.textContent = '×';
+        x.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          state[side].file = null;
+          renderBox(boxId, side);
+          sync();
+        });
+        box.appendChild(x);
+      })['catch'](function () {
+        box.innerHTML = '<span>已拍<br>无法预览</span>';
+      });
+    } else {
+      box.className = 'shot-box';
+      box.innerHTML = '<span>未拍<br>点此拍摄</span>';
+      box.onclick = function () { pick(side); };
+    }
+  }
+
+  function pick(side) {
+    var inp = $(side === 'eval' ? 'inCamEval' : 'inCamInsp');
+    inp.value = '';
+    inp.click();
+  }
+  $('evalShot').addEventListener('click', function () { pick('eval'); });
+  $('inspShot').addEventListener('click', function () { pick('insp'); });
+
+  function bindCam(inputId, side, boxId, metaId) {
+    $(inputId).addEventListener('change', function () {
+      if (!this.files || !this.files[0]) return;
+      var raw = this.files[0];
+      var meta = $(metaId);
+      meta.innerHTML = '<span class="chip">读取中…</span>';
+      FaceUI.pickImage(raw, { maxMB: 14 }).then(function (r) {
+        state[side].file = r.file;
+        var chips = ['<span class="chip ok">' + FaceUI.fmtSize(r.file.size) + '</span>'];
+        if (r.converted) chips.push('<span class="chip ok">' + r.converted + '</span>');
+        meta.innerHTML = chips.join('');
+        renderBox(boxId, side);
+        sync();
+      })['catch'](function (e) {
+        meta.innerHTML = '<span class="chip bad">未采用</span>';
+        FaceUI.toast(e.message || '图片读取失败');
+      });
+    });
+  }
+  bindCam('inCamEval', 'eval', 'evalBox', 'evalMeta');
+  bindCam('inCamInsp', 'insp', 'inspBox', 'inspMeta');
+
+  /* ---------- 就绪判断 ---------- */
+  function sync() {
+    var go = $('go');
+    var biz = $('bizId').value.trim();
+    var eUid = $('evalUid').value.trim();
+    var iUid = $('inspUid').value.trim();
+    var ready = state.eval.file && state.insp.file && eUid && iUid && biz && !state.busy;
+
+    go.disabled = !ready;
+    if (state.busy) {
+      go.innerHTML = '<span class="loading"></span>核验中…';
+    } else if (!biz) {
+      go.textContent = '请填写评估单号';
+    } else if (!eUid || !iUid) {
+      go.textContent = '请填写两个人的编号';
+    } else if (eUid.toUpperCase() === iUid.toUpperCase()) {
+      go.textContent = '两个人的编号不能相同';
+      go.disabled = true;
+    } else if (!state.eval.file || !state.insp.file) {
+      go.textContent = '两位都还没拍照';
+    } else {
+      go.textContent = '开始核验（2 人）';
+    }
+
+    var hint = $('pairHint');
+    if (eUid && iUid && eUid.toUpperCase() === iUid.toUpperCase()) {
+      hint.style.display = 'block';
+      hint.textContent = '评估员和巡查员的编号填成了同一个，请分开填写。';
+    } else {
+      hint.style.display = 'none';
+    }
+  }
+  $('bizId').addEventListener('input', sync);
+
+  /* ---------- 提交：两个人各调一次 verify，绑同一个单号 ---------- */
+  $('go').addEventListener('click', function () {
+    if (state.busy) return;
+    state.busy = true;
+    sync();
+
+    var biz = $('bizId').value.trim();
+    var eUid = $('evalUid').value.trim().toUpperCase();
+    var iUid = $('inspUid').value.trim().toUpperCase();
+    var res = $('res');
+    res.className = 'res';
+    res.innerHTML = '';
+    partial = [];   // 每次提交重新收集，避免上一次的结果串到这一次
+
+    // 串行而不是并行：同一台机器上两个人同时进检测会互相排队，
+    // 串行反而更快出第一屏结果，日志也不会交错。
+    verifyOne(eUid, state.eval.file, biz).then(function (e) {
+      showPartial(eUid, '评估员', e);
+      return verifyOne(iUid, state.insp.file, biz).then(function (i) {
+        showPartial(iUid, '巡查员', i);
+        return [e, i];
+      });
+    }).then(function (pair) {
+      state.busy = false;
+      sync();
+      renderPair(biz, pair);
+      window.scrollTo({ top: res.offsetTop - 20, behavior: 'smooth' });
+    })['catch'](function (err) {
+      state.busy = false;
+      sync();
+      res.innerHTML = '<div class="res-card fail"><div class="verdict">提交失败</div>'
+        + '<div class="score-note">' + FaceUI.escapeHtml(err.message || '网络异常') + '</div></div>';
+      res.className = 'res show';
+    });
+  });
+
+  function verifyOne(uid, file, biz) {
+    var fd = new FormData();
+    fd.append('file', file, file.name || 'face.jpg');
+    fd.append('userId', uid);
+    fd.append('scene', SCENE);
+    fd.append('bizId', biz);
+    fd.append('operator', uid);
+    var t0 = Date.now();
+    return FaceUI.postForm('/api/face/mp/verify', fd, 60000).then(function (json) {
+      if (json.code !== 200) {
+        return { ok: false, uid: uid, reason: json.msg || '核验失败', netMs: Date.now() - t0 };
+      }
+      var d = json.data || {};
+      return {
+        ok: !!d.pass,
+        uid: uid,
+        needEnroll: !!d.needEnroll,
+        reason: d.reason || (d.pass ? '核验通过' : '核验不通过'),
+        cosine: d.cosine,
+        threshold: d.threshold,
+        matchPass: !!d.matchPass,
+        livenessPass: !!d.livenessPass,
+        costMs: d.costMs,
+        netMs: Date.now() - t0
+      };
+    }, function (e) {
+      return { ok: false, uid: uid, reason: e.message || '网络异常', netMs: Date.now() - t0 };
+    });
+  }
+
+  var partial = [];
+
+  function showPartial(uid, role, r) {
+    partial.push({ uid: uid, role: role, r: r });
+    var res = $('res');
+    res.className = 'res show';
+    res.innerHTML = partial.map(function (p) {
+      return '<div class="res-card ' + (p.r.ok ? 'pass' : 'fail') + '">'
+        + '<div class="verdict" style="font-size:18px">' + p.role + ' ' + FaceUI.escapeHtml(p.uid)
+        + ' · ' + (p.r.ok ? '通过' : '不通过') + '</div>'
+        + '<div class="score-note">' + FaceUI.escapeHtml(p.r.reason) + '</div>'
+        + '</div>';
+    }).join('');
+  }
+
+  function renderPair(biz, pair) {
+    var res = $('res');
+    var allPass = pair.every(function (x) { return x.ok; });
+    var rows = pair.map(function (x) {
+      var role = x === pair[0] ? '评估员' : '巡查员';
+      var val = x.needEnroll ? '未建档' : (x.ok ? '通过' : '不通过');
+      var detail = x.cosine == null ? '' : '　cosine ' + x.cosine.toFixed(3) + ' / ' + x.threshold;
+      return '<div class="pair-row ' + (x.ok ? 'ok' : 'bad') + '">'
+        + '<span class="who">' + role + ' ' + FaceUI.escapeHtml(x.uid) + '</span>'
+        + '<span class="val ' + (x.ok ? 'ok' : 'bad') + '">' + val + detail + '</span>'
+        + '</div>';
+    }).join('');
+
+    var tip = '';
+    if (!allPass) {
+      var bad = pair.filter(function (x) { return !x.ok; });
+      if (bad.some(function (x) { return x.needEnroll; })) {
+        tip = '有人还没有底照，请先由管理员建档，否则无法签到。';
+      } else {
+        tip = '让不通过的人重拍：摘口罩、正对镜头、站在亮处，并把脸靠近一些。'
+          + '两个人的记录都已按同一评估单号留痕，重拍会用新的核验覆盖结论。';
+      }
+    }
+
+    var kv = pair.map(function (x) {
+      return '<div>' + FaceUI.escapeHtml(x.uid) + ' 服务耗时 <b>' + (x.costMs == null ? '—' : x.costMs + ' ms')
+        + '</b>　往返 <b>' + x.netMs + ' ms</b></div>';
+    }).join('');
+
+    res.innerHTML = '<div class="res-card ' + (allPass ? 'pass' : 'fail') + '">'
+      + '<div class="verdict" style="font-size:22px">'
+      + (allPass ? '两人均已到场' : '到场记录不完整') + '</div>'
+      + '<div class="score-note">评估单 ' + FaceUI.escapeHtml(biz) + '</div>'
+      + '<div class="pair-res">' + rows + '</div>'
+      + (tip ? '<div class="body-text" style="margin-top:12px">' + FaceUI.escapeHtml(tip) + '</div>' : '')
+      + '<div class="kv" style="margin-top:12px">' + kv + '</div>'
+      + '</div>';
+
+    res.className = 'res show';
+
+    // 两人都过了才清照片，任一人没过就留着方便只重拍那一个
+    if (allPass) {
+      state.eval.file = null;
+      state.insp.file = null;
+      renderBox('evalBox', 'eval');
+      renderBox('inspBox', 'insp');
+      $('evalMeta').innerHTML = '';
+      $('inspMeta').innerHTML = '';
+      partial = [];
+      sync();
+    }
+  }
+
+  /* ---------- 启动 ---------- */
+  renderBox('evalBox', 'eval');
+  renderBox('inspBox', 'insp');
+  sync();
+})();
+</script>
+</body>
+</html>
