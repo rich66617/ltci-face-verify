@@ -8,12 +8,18 @@ server:
 spring:
   application:
     name: ltci-face-demo
+  # 本机私有配置（数据库地址/账号密码、AES 密钥、票据密钥）放 application-local.yml，
+  # 该文件已 gitignore，不随仓库分发。别人 clone 后复制 application-local.yml.example 再填。
+  # 这样仓库里就不存在任何明文口令，同时本地「IDEA 点运行」仍然零配置。
+  profiles:
+    include: local
   # 方案 2：人脸特征入库。数据库与主业务库共用，表由 sql/ltci_face_record_20261102.sql 创建。
-  # 生产用环境变量注入，不要把真实密码提交到仓库。
+  # 连接信息一律走环境变量或 application-local.yml，仓库里不留默认值 ——
+  # 留了默认值等于把生产库口令公开在代码里，改不改由人自觉，靠不住。
   datasource:
-    url: "${FACE_DB_URL:jdbc:mysql://192.168.124.21:3306/ltci?useUnicode=true&characterEncoding=utf8&zeroDateTimeBehavior=convertToNull&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai}"
-    username: "${FACE_DB_USER:ltci}"
-    password: "${FACE_DB_PASSWORD:LtciDev#2026}"
+    url: "${FACE_DB_URL:}"
+    username: "${FACE_DB_USER:}"
+    password: "${FACE_DB_PASSWORD:}"
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
       maximum-pool-size: 5
@@ -95,8 +101,10 @@ face:
   ticket:
     enabled: true
     # ⚠️ 必须与主后端 ltci.face.ticket-secret 完全一致，不一致会导致所有核验被拒。
-    # 正式环境用环境变量注入，不要用这个默认值。
-    secret: "${FACE_TICKET_SECRET:ltci-face-ticket-2026-change-me}"
+    # 仓库里不再放默认值：密钥写进代码等于没有密钥，任何人拿到源码都能伪造成一张「核验通过」的票。
+    # 本机填 application-local.yml，生产用环境变量 FACE_TICKET_SECRET 注入。
+    # 留空时启动直接失败（见 FaceTicketIssuer），不会静默用空密钥签票。
+    secret: "${FACE_TICKET_SECRET:}"
     # 票有效期（秒）：一次核验从算出结论到主后端落库通常是几秒，5 分钟足够
     ttl-seconds: 300
     # 活体概率阈值，低于此值判为非活体
@@ -126,7 +134,9 @@ face:
     store: "${FACE_STORE:mysql}"
     # 32 字节 Base64 密钥。生产用环境变量 FACE_ENCRYPTION_KEY 覆盖；一旦上线换密钥，已入库特征将无法解密。
     # 生成示例：openssl rand -base64 32
-    encryption-key: "${FACE_ENCRYPTION_KEY:cyfJYYt5ophEp5v4DH1wfJcARsnjvGR3tBbKxuolMSw=}"
+    # 仓库里留空（本机填 application-local.yml）：密钥进仓库等于特征库等于明文。
+    # 留空时按明文读写并打 WARN，仅够本地调试；生产必须配。
+    encryption-key: "${FACE_ENCRYPTION_KEY:}"
     # 建档人员类型。小程序统一用 mpUserId，固定 MP；接入后台人员库后可改 ASSESSOR / WORKER / INSURED。
     user-type: "${FACE_USER_TYPE:MP}"
     # 以下三项只在 store=file 时生效

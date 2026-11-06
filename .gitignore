@@ -57,3 +57,7 @@ _*.log
 # 抽查池记录（含人员编号、业务单号，测试期留档不进仓库）
 face-review.tsv
 _face-review*.tsv
+
+# 本机私有配置：数据库口令、AES 特征密钥、票签密钥（2026-11-06）
+# 模板 application-local.yml.example 入库，真实值只在本地
+application-local.yml

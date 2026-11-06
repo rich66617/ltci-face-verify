@@ -43,7 +43,14 @@ public class FaceTicketIssuer
     /** 占位默认值：两边不一致会导致全部核验被拒，正式环境必须用同一串密钥覆盖 */
     private static final String DEFAULT_SECRET = "ltci-face-ticket-2026-change-me";
 
-    @Value("${face.ticket.secret:" + DEFAULT_SECRET + "}")
+    /**
+     * 签票密钥。
+     *
+     * <p>仓库里不再给默认值（2026-11-06）：密钥写进代码等于没有密钥，
+     * 任何人拿到源码都能自己造一张「核验通过」的票，706 行的四道校验全部白做。
+     * 本机填 application-local.yml，生产用环境变量 FACE_TICKET_SECRET。
+     */
+    @Value("${face.ticket.secret:}")
     private String secret;
 
     /** 票据有效期（秒）。主后端收到时要求 exp 未过，且 jti 未被消费过 */
@@ -53,6 +60,34 @@ public class FaceTicketIssuer
     /** 关掉签票：返回 null，返回体里就没有 ticket 字段，主后端在非强制模式下照旧 */
     @Value("${face.ticket.enabled:true}")
     private boolean enabled;
+
+    /**
+     * 启动自检：密钥没配就拒绝启动。
+     *
+     * <p>宁可起不来，也不要静默用空密钥签票 —— 空密钥签出来的票，
+     * 任何拿到代码的人都能伪造，而且日志里一切正常，只有真出事才会发现。
+     *
+     * <p>{@code face.ticket.enabled=false} 时跳过：那是明确「不要票」的配置，不需要密钥。
+     */
+    @jakarta.annotation.PostConstruct
+    void checkSecret()
+    {
+        if (!enabled)
+        {
+            log.warn("人脸票据签发已关闭（face.ticket.enabled=false）：主后端若仍是强制验票模式，所有核验都会被拒");
+            return;
+        }
+        if (secret == null || secret.isBlank())
+        {
+            throw new IllegalStateException("face.ticket.secret 未配置，拒绝启动。"
+                    + "请在 application-local.yml（不入库）或环境变量 FACE_TICKET_SECRET 里配置，"
+                    + "且必须与主后端 ltci.face.ticket-secret 完全一致");
+        }
+        if (DEFAULT_SECRET.equals(secret))
+        {
+            log.warn("face.ticket.secret 仍在使用旧的公开默认值，任何人都能伪造成票据，正式环境务必换掉");
+        }
+    }
 
     /**
      * 签发。
