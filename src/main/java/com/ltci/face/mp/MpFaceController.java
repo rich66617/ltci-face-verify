@@ -265,8 +265,23 @@ public class MpFaceController {
             return ok(data);
         }
 
+        // 闸三：同一张照片不能给两个账号建档（2026-11-06）。
+        // 原来这条只在主后端的兼容层里做，而且拿 embedding 列比对 —— 兼容层存原图 SHA-256、
+        // 这里存 AES-GCM 加密特征，两个值永远不相等，所以只要走 8090 就形同不设防：
+        // 一张别人的照片可以给任意多个编号建底照。现在按原图哈希查，语义才对得上。
+        // 只排自己，同一个人换底照不受影响。
+        String imageHash = FrameHash.sha256Hex(bytes);
+        String takenBy = templates.findOtherByImageHash(imageHash, uid);
+        if (takenBy != null) {
+            log.warn("建档被拒：照片已被他人占用 uid={} 占用者={}", uid, takenBy);
+            Map<String, Object> data = fail("该照片已被其他账号用于实名建档，请本人现场重拍（不能复用他人照片）");
+            data.put("blockedBy", "DUPLICATE_PHOTO");
+            return ok(data);
+        }
+
         boolean replaced = templates.exists(uid);
-        FaceTemplateStore.Template tpl = templates.save(uid, a.embedding(), engine.name(), source, operator);
+        FaceTemplateStore.Template tpl = templates.save(uid, a.embedding(), engine.name(), source, operator,
+                imageHash);
 
         // 采集期附带存原图，供阈值校准重算
         String samplePath = null;

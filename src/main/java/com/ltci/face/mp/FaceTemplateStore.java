@@ -89,6 +89,8 @@ public class FaceTemplateStore {
     private final JdbcTemplate jdbc;
     private final AesGcmCipher cipher;
     private final Map<String, Template> store = new ConcurrentHashMap<>();
+    /** 库里有没有 image_hash 列（原图查重用）。没有就自动补，补不上就关掉查重。 */
+    private boolean hasImageHash;
 
     public FaceTemplateStore(@Value("${face.mp.store:file}") String mode,
                              @Value("${face.mp.template-file:face-templates.tsv}") String file,
@@ -130,11 +132,70 @@ public class FaceTemplateStore {
             Integer count = jdbc.queryForObject(
                     "SELECT COUNT(*) FROM ltci_face_record WHERE user_type = ? AND deleted = 0",
                     Integer.class, userType);
-            log.info("人脸建档库已连接 MySQL：表 ltci_face_record，user_type={}，有效档案 {} 条，特征加密={}",
-                    userType, count, cipher.enabled() ? "AES-GCM" : "明文(开发)");
+            ensureImageHashColumn();
+            log.info("人脸建档库已连接 MySQL：表 ltci_face_record，user_type={}，有效档案 {} 条，特征加密={}，原图查重={}",
+                    userType, count, cipher.enabled() ? "AES-GCM" : "明文(开发)",
+                    hasImageHash ? "开启" : "关闭");
         } catch (RuntimeException e) {
             throw new IllegalStateException("人脸建档库 MySQL 初始化失败：请先执行 sql/ltci_face_record_20261102.sql，"
                     + "并检查 spring.datasource 配置。原因：" + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 确保 {@code image_hash} 列存在（2026-11-06）。
+     *
+     * <p><b>补的是什么洞</b>：「同一张照片不能给两个账号建档」原来只做在主后端的兼容层，
+     * 而且拿 embedding 列比对 —— 兼容层往 embedding 塞原图 SHA-256，
+     * 8090 往同一列塞 AES-GCM 加密的 128 维特征，两个值永远不可能相等。
+     * 于是只要 FACE_BASE_URL 指向 8090，这条查重就完全失效：一张照片能给两个编号建档。
+     *
+     * <p>原图哈希单独成一列，两个入口都写、都查，语义才一致。
+     * 启动时自动补列（幂等）；补不上只 WARN 并关掉查重 —— 查重是附加防线，
+     * 不能因为它把整个建档流程挡死。
+     */
+    private void ensureImageHashColumn() {
+        try {
+            Integer n = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM information_schema.COLUMNS "
+                            + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ltci_face_record' "
+                            + "AND COLUMN_NAME = 'image_hash'", Integer.class);
+            if (n != null && n > 0) {
+                hasImageHash = true;
+                return;
+            }
+            jdbc.execute("ALTER TABLE ltci_face_record ADD COLUMN image_hash CHAR(64) NULL "
+                    + "COMMENT '底照原图 SHA-256，跨账号查重用', ADD KEY idx_image_hash (image_hash)");
+            hasImageHash = true;
+            log.info("ltci_face_record 已补 image_hash 列：历史记录该列为空，不参与跨账号查重");
+        } catch (RuntimeException e) {
+            hasImageHash = false;
+            log.warn("image_hash 列不可用，跨账号同图查重已关闭（可手工执行 "
+                    + "sql/ltci_face_record_image_hash_20261106.sql）：{}", e.getMessage());
+        }
+    }
+
+    /**
+     * 这张底照有没有被别的编号用过（按原图 SHA-256）。
+     *
+     * <p>只排自己，保证同一个人换底照不受影响。库不可用或列不存在时返回 null，
+     * 交由调用方走「查重不可用」的正常路径。
+     *
+     * @return 占用该图的 userId；没有则 null
+     */
+    public String findOtherByImageHash(String imageHash, String excludeUserId) {
+        if (!isMysql() || !hasImageHash || imageHash == null || imageHash.isBlank()) {
+            return null;
+        }
+        try {
+            List<String> rows = jdbc.queryForList(
+                    "SELECT user_id FROM ltci_face_record WHERE user_type = ? AND deleted = 0 "
+                            + "AND image_hash = ? AND user_id <> ? LIMIT 1",
+                    String.class, userType, imageHash, excludeUserId);
+            return rows.isEmpty() ? null : rows.get(0);
+        } catch (RuntimeException e) {
+            log.warn("原图查重失败（不影响建档）：{}", e.getMessage());
+            return null;
         }
     }
 
@@ -206,10 +267,24 @@ public class FaceTemplateStore {
     /**
      * 建档 / 换底照。已有档案时版本号递增，旧版本只留在变更表里。
      */
+    // 两个重载都要标：外部无论调哪个都经过一次代理，事务才会真正开启。
+    // 只标在 6 参版本上不行 —— 5 参版本内部转调属于自调用，不走代理，事务不生效。
     @Transactional
     public Template save(String userId, float[] embedding, String algo, String source, String operator) {
+        return save(userId, embedding, algo, source, operator, null);
+    }
+
+    /**
+     * 建档 / 换底照（带原图哈希）。
+     *
+     * @param imageHash 底照原图的 SHA-256，用于「同一张照片不能给两个账号建档」的跨账号查重。
+     *                  传 null 表示调用方拿不到原图（例如后台只传了特征），该条不参与查重。
+     */
+    @Transactional
+    public Template save(String userId, float[] embedding, String algo, String source, String operator,
+                         String imageHash) {
         if (isMysql()) {
-            return saveMysql(userId, embedding, algo, source, operator);
+            return saveMysql(userId, embedding, algo, source, operator, imageHash);
         }
         Template old = store.get(userId);
         int version = old == null ? 1 : old.version() + 1;
@@ -223,7 +298,8 @@ public class FaceTemplateStore {
         return t;
     }
 
-    private Template saveMysql(String userId, float[] embedding, String algo, String source, String operator) {
+    private Template saveMysql(String userId, float[] embedding, String algo, String source, String operator,
+                               String imageHash) {
         String src = blankTo(source, "ONSITE");
         String op = blankTo(operator, "-");
         byte[] encrypted = cipher.encrypt(toBytes(embedding));
@@ -239,13 +315,20 @@ public class FaceTemplateStore {
         long recordId;
         int version;
         String event;
+        // 列不存在（老库没补）或调用方没给原图时，SQL 里就不带这一列，避免整条写入失败
+        boolean withHash = hasImageHash && imageHash != null && !imageHash.isBlank();
         if (rows.isEmpty()) {
             KeyHolder keyHolder = new GeneratedKeyHolder();
             jdbc.update(con -> {
                 PreparedStatement ps = con.prepareStatement(
-                        "INSERT INTO ltci_face_record"
-                                + "(user_id, user_type, embedding, algo, source, operator_id, version, status, created_at, updated_at) "
-                                + "VALUES(?,?,?,?,?,?,1,1,NOW(),NOW())",
+                        withHash
+                                ? "INSERT INTO ltci_face_record"
+                                        + "(user_id, user_type, embedding, algo, source, operator_id, "
+                                        + "version, status, image_hash, created_at, updated_at) "
+                                        + "VALUES(?,?,?,?,?,?,1,1,?,NOW(),NOW())"
+                                : "INSERT INTO ltci_face_record"
+                                        + "(user_id, user_type, embedding, algo, source, operator_id, version, status, created_at, updated_at) "
+                                        + "VALUES(?,?,?,?,?,?,1,1,NOW(),NOW())",
                         Statement.RETURN_GENERATED_KEYS);
                 ps.setString(1, userId);
                 ps.setString(2, userType);
@@ -253,6 +336,9 @@ public class FaceTemplateStore {
                 ps.setString(4, algo);
                 ps.setString(5, src);
                 ps.setString(6, op);
+                if (withHash) {
+                    ps.setString(7, imageHash);
+                }
                 return ps;
             }, keyHolder);
             Number key = keyHolder.getKey();
@@ -267,9 +353,14 @@ public class FaceTemplateStore {
             recordId = row.id();
             version = row.version() + 1;
             event = row.deleted() == 0 ? "REPLACE" : "ENROLL";
-            jdbc.update("UPDATE ltci_face_record SET embedding = ?, algo = ?, source = ?, operator_id = ?, "
-                            + "version = ?, status = 1, deleted = 0, updated_at = NOW() WHERE id = ?",
-                    encrypted, algo, src, op, version, recordId);
+            jdbc.update(withHash
+                            ? "UPDATE ltci_face_record SET embedding = ?, algo = ?, source = ?, operator_id = ?, "
+                                    + "version = ?, status = 1, deleted = 0, image_hash = ?, updated_at = NOW() WHERE id = ?"
+                            : "UPDATE ltci_face_record SET embedding = ?, algo = ?, source = ?, operator_id = ?, "
+                                    + "version = ?, status = 1, deleted = 0, updated_at = NOW() WHERE id = ?",
+                    withHash
+                            ? new Object[] {encrypted, algo, src, op, version, imageHash, recordId}
+                            : new Object[] {encrypted, algo, src, op, version, recordId});
         }
 
         insertLog(recordId, userId, event, src, op, version, hash, null);
