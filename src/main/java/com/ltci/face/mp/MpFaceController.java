@@ -9,6 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -42,8 +43,16 @@ public class MpFaceController {
 
     private static final Logger log = LoggerFactory.getLogger(MpFaceController.class);
 
-    /** 演示用默认用户；正式环境由登录态解析出 userId，禁止前端传。 */
-    private static final String DEFAULT_USER = "demo-01";
+    /*
+     * 2026-11-06 去掉「演示默认用户 demo-01」兜底。
+     *
+     * 原来前端漏传 userId（比如资料还没加载完就点了签到）时，这里静默换成 demo-01，
+     * 后果是两个人的脸都拿去跟 demo-01 的底照比：
+     *   ① 谁都能过 demo-01 那一关，核验失去意义；
+     *   ② 签出来的票绑定的是 demo-01，主后端一验就报「凭证与当前用户不匹配」，
+     *      用户看到的是「我明明拍过了却签到失败」，现场很难判断问题出在哪。
+     * 现在缺 userId 直接拒，错误信息说清楚该做什么，不再张冠李戴。
+     */
 
     /** 三个业务场景。写进留痕，事后按场景统计通过率。 */
     private static final List<String> SCENES = List.of("ASSESSOR", "WORKER", "INSURED");
@@ -111,8 +120,21 @@ public class MpFaceController {
     /** 页面进来自检：引擎是否就绪、活体是否可用、该用户是否已建档、库里共几人。 */
     @GetMapping("/status")
     public Map<String, Object> status(@RequestParam(value = "userId", required = false) String userId) {
-        String uid = uid(userId);
         Map<String, Object> data = new LinkedHashMap<>();
+        // 查询接口缺 userId 不算错误：返回「未建档」，前端据此提示去采集。
+        // 页面进来自检时账号信息可能还没加载完，这里报错只会弹一句让人摸不着头脑的提示。
+        if (userId == null || userId.isBlank()) {
+            data.put("userId", null);
+            data.put("enrolled", false);
+            data.put("engine", engine.name());
+            data.put("ready", engine.isReady());
+            data.put("supportsLiveness", engine.supportsLiveness());
+            data.put("matchThreshold", matchThreshold);
+            data.put("reviewThreshold", reviewThreshold);
+            data.put("templateCount", templates.size());
+            return ok(data);
+        }
+        String uid = uid(userId);
         data.put("engine", engine.name());
         data.put("ready", engine.isReady());
         data.put("supportsLiveness", engine.supportsLiveness());
@@ -460,8 +482,10 @@ public class MpFaceController {
         }
         long maxBytes = videoExtractor.maxBytes();
         if (file.getSize() > maxBytes) {
+            // 文案跟着 1 分钟口径走（2026-11-05 起录 60 秒）。原来这里还写着「录制 3~5 秒」，
+            // 用户按提示重录还是超，因为真正的原因是画质/码率，不是时长。
             return ok(fail("视频过大（" + (file.getSize() / 1024 / 1024) + "MB），请控制在 "
-                    + (maxBytes / 1024 / 1024) + "MB 以内、录制 3~5 秒"));
+                    + (maxBytes / 1024 / 1024) + "MB 以内：把手机画质调到 720p，或提前按「结束」"));
         }
         byte[] bytes = file.getBytes();
         if (!VideoFrameExtractor.looksLikeVideo(bytes)) {
@@ -873,8 +897,38 @@ public class MpFaceController {
 
     /* ==================== 内部 ==================== */
 
+    /**
+     * 解析被核验人。
+     *
+     * <p>空值直接抛 {@link MissingUserIdException}，由下面的 {@code @ExceptionHandler}
+     * 转成统一返回体 —— 六个接口都不用各自判一次，也不会漏掉任何一个。
+     */
     private String uid(String userId) {
-        return (userId == null || userId.isBlank()) ? DEFAULT_USER : userId.trim();
+        if (userId == null || userId.isBlank()) {
+            throw new MissingUserIdException();
+        }
+        return userId.trim();
+    }
+
+    /** userId 缺失。单独一个异常类型，避免把其它参数错误也归成「缺 userId」。 */
+    private static class MissingUserIdException extends RuntimeException {
+        MissingUserIdException() {
+            super("缺少 userId：不知道核验的是谁。请退出重登后再试，若仍失败请联系管理员");
+        }
+    }
+
+    /**
+     * 缺 userId 的统一出口。
+     *
+     * <p>返回 HTTP 200 + {@code pass=false}，跟其它业务失败同一种形状，
+     * 前端 {@code handleBody} 不用为它写特殊分支 —— 直接展示 reason 即可。
+     */
+    @ExceptionHandler(MissingUserIdException.class)
+    public Map<String, Object> onMissingUserId(MissingUserIdException e) {
+        Map<String, Object> data = fail(e.getMessage());
+        data.put("needLogin", true);
+        log.warn("请求缺少 userId，已拒绝：{}", e.getMessage());
+        return ok(data);
     }
 
     private Map<String, Object> fail(String reason) {
