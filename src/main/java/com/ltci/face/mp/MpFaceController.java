@@ -71,6 +71,16 @@ public class MpFaceController {
     private final float matchThreshold;
     private final float reviewThreshold;
     private final float livenessThreshold;
+    /**
+     * 是否允许调用方用 {@code skipLiveness=true} 跳过活体（2026-11-06）。
+     *
+     * <p>原来是公开参数、无任何开关：任何人构造一个 multipart 请求带上 skipLiveness=true，
+     * 拿一张静态照片就能拿到 PASS 票（实测 cosine 0.73），主后端照收 —— 静默活体这道门等于敞开。
+     *
+     * <p>现在默认 false：参数照收（保持接口兼容），但不生效，同时打一条 WARN。
+     * 只在本地采集/校准或 <b>明确知道自己在做什么</b> 的环境里，于 application-local.yml 打开。
+     */
+    private final boolean allowSkipLiveness;
 
     public MpFaceController(FaceEngine engine,
                             FaceTemplateStore templates,
@@ -82,7 +92,8 @@ public class MpFaceController {
                             FaceReviewStore reviews,
                             @Value("${face.match-threshold:0.363}") float matchThreshold,
                             @Value("${face.review-threshold:0.40}") float reviewThreshold,
-                            @Value("${face.liveness.threshold:0.5}") float livenessThreshold) {
+                            @Value("${face.liveness.threshold:0.5}") float livenessThreshold,
+                            @Value("${face.mp.allow-skip-liveness:false}") boolean allowSkipLiveness) {
         this.engine = engine;
         this.templates = templates;
         this.verifyLog = verifyLog;
@@ -94,6 +105,11 @@ public class MpFaceController {
         this.matchThreshold = matchThreshold;
         this.reviewThreshold = reviewThreshold;
         this.livenessThreshold = livenessThreshold;
+        this.allowSkipLiveness = allowSkipLiveness;
+        if (allowSkipLiveness) {
+            log.warn("⚠️ 已开启 face.mp.allow-skip-liveness：调用方可传 skipLiveness=true 跳过活体。"
+                    + "只允许出现在本机调试/采集环境，生产必须关闭");
+        }
     }
 
     /* ==================== 自检与统计 ==================== */
@@ -222,6 +238,7 @@ public class MpFaceController {
             return ok(fail("请拍摄人脸照片"));
         }
         String uid = uid(userId);
+        boolean skip = skipLive(skipLiveness);
         logUpload("建档", uid, file);
 
         byte[] bytes = file.getBytes();
@@ -248,7 +265,7 @@ public class MpFaceController {
         // 闸一：活体。建档时不做这一步，等于允许任何人拿别人的照片注册
         LivenessResult live = a.liveness();
         boolean liveOk = live != null && live.live();
-        if (!skipLiveness && engine.supportsLiveness() && !liveOk) {
+        if (!skip && engine.supportsLiveness() && !liveOk) {
             Map<String, Object> data = fail("活体未通过，建档必须本人现场拍摄（"
                     + labelCn(live) + "）");
             data.put("liveness", livenessMap(live));
@@ -447,7 +464,7 @@ public class MpFaceController {
         }
 
         List<Frame> frames = analyzeFrames(images, tpl.embedding(), uid);
-        return ok(decide(frames, uid, sc, bizId, operator, skipLiveness, "PHOTO", null, false, t0));
+        return ok(decide(frames, uid, sc, bizId, operator, skipLive(skipLiveness), "PHOTO", null, false, t0));
     }
 
     /**
@@ -541,7 +558,7 @@ public class MpFaceController {
             return ok(rejectDuplicate(uid, sc, bizId, operator, same, videoHash, t0));
         }
 
-        Map<String, Object> data = decide(picked, uid, sc, bizId, operator, skipLiveness,
+        Map<String, Object> data = decide(picked, uid, sc, bizId, operator, skipLive(skipLiveness),
                 "VIDEO", videoHash, false, t0);
         data.put("video", videoMeta(ex, videoHash, frameHash, picked.size()));
 
@@ -923,6 +940,24 @@ public class MpFaceController {
             throw new MissingUserIdException();
         }
         return userId.trim();
+    }
+
+    /**
+     * 调用方要跳活体 + 本环境允许跳，才真的跳。
+     *
+     * <p>两个条件缺一不可。参数在接口上保留着，是为了不破坏既有调用方（尤其是采集工具），
+     * 但「允许跳」这件事只能由服务端配置决定，不能由请求方决定。
+     */
+    private boolean skipLive(boolean requested) {
+        if (!requested) {
+            return false;
+        }
+        if (!allowSkipLiveness) {
+            log.warn("收到 skipLiveness=true，但本环境未开启 face.mp.allow-skip-liveness，已忽略（活体照常判定）");
+            return false;
+        }
+        log.warn("skipLiveness=true 生效：本次跳过活体判定，仅限调试环境");
+        return true;
     }
 
     /** userId 缺失。单独一个异常类型，避免把其它参数错误也归成「缺 userId」。 */

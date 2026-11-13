@@ -21,6 +21,9 @@ face:
     # 必填（生产）。32 字节 Base64：openssl rand -base64 32
     # ⚠️ 换掉这串，库里已有的特征就再也解不开。本地调试可以先留空（明文读写 + WARN）。
     encryption-key: <32字节Base64>
+    # 可选，默认 false。true = 调用方可传 skipLiveness=true 跳过活体。
+    # 只在本机采集/校准用；生产保持 false，否则一张静态照片就能免活体拿到 PASS 票。
+    allow-skip-liveness: false
   ticket:
     # 必填。签票密钥，必须与主后端 ltci-ruo-yi/application-local.yml 的
     # ltci.face.ticket-secret 完全一致，否则所有核验都会被判凭证无效。

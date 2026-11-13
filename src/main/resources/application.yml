@@ -25,6 +25,15 @@ spring:
       maximum-pool-size: 5
       minimum-idle: 1
       connection-timeout: 5000
+      # 2026-11-06 补：原来只有上面三项，池子里的连接建好就再也不管。
+      # 本库在 192.168.124.21（另一台机器），人走开一会儿，中间的交换机/防火墙/休眠
+      # 会把空闲 TCP 掐掉，而池子里还留着这个死连接，下次取出来用就抛
+      # "No operations allowed after connection closed"（11-06 13:06 那次就是这么报的）。
+      # keepalive-time：每 60 秒探一次空闲连接，死的当场换掉，不是等用到才炸。
+      # max-lifetime：连接最多活 10 分钟就主动重建，远小于 MySQL wait_timeout(28800s)，
+      # 保证永远是客户端先回收，不会撞上服务端主动断连。
+      keepalive-time: 60000
+      max-lifetime: 600000
   servlet:
     multipart:
       # 照片：手机端直传原图（不在前端压缩），12MP 约 4~8MB；
@@ -130,6 +139,11 @@ face:
     max-bytes: 104857600
   # 小程序端（/api/face/mp/**）配置
   mp:
+    # 是否允许请求方用 skipLiveness=true 跳过活体（2026-11-06 新增）。
+    # 默认 false：静态照片被判定为非活体时必须拒绝，这是防"拿别人照片过核验"的最后一关。
+    # 只有本机采集/校准需要人工绕过时才在 application-local.yml 里打开，
+    # 生产环境保持 false —— 打开等于任何人都能免活体拿到 PASS 票。
+    allow-skip-liveness: false
     # 特征存储：mysql = 写 ltci_face_record（方案 2，生产，共享库 192.168.124.21）；file = 本地 TSV（无数据库时演示用）
     store: "${FACE_STORE:mysql}"
     # 32 字节 Base64 密钥。生产用环境变量 FACE_ENCRYPTION_KEY 覆盖；一旦上线换密钥，已入库特征将无法解密。
