@@ -411,6 +411,120 @@ public class MpFaceController {
         return ok(data);
     }
 
+    /* ==================== 参保人手持身份证活体 ==================== */
+
+    /**
+     * 参保人手持身份证照片的活体校验（2026-11-18）。
+     *
+     * <p>为什么不走 {@link #verify}：那条链路是「跟底照比对」。参保人端 11-02 已经砍掉人脸建档，
+     * 没有底照，传进来只会拿到 {@code needEnroll}。而手持身份证要回答的问题本来也不是「是不是本人」，
+     * 而是「这张是现场拍的，还是拿照片/屏幕糊弄的」。
+     *
+     * <p>能判什么、判不了什么，必须写在代码里，否则上线后一定会被当成身份核验用：
+     * <ul>
+     *   <li><b>能判</b>：画面里有没有人。只把证件放桌上拍，人脸数为 0，直接拒。</li>
+     *   <li><b>能判</b>：那张脸是不是活人。纸质照片(printScore)、屏幕翻拍(replayScore)会被拦。</li>
+     *   <li><b>判不了</b>：证件真伪、证件上的人是不是举证件的人、证件是不是别人的。
+     *       这三件事只有两条路——OCR 身份证号跟档案比对，或者给参保人建底照后走 {@code /verify} 比对。</li>
+     * </ul>
+     *
+     * <p>结论口径：这是「存证质量 + 防翻拍」，<b>不是身份认证结论</b>，别拿去当"已证明是本人"的依据。
+     * 每次调用都落 {@link FaceVerifyLog}，userId 固定写 HOLD_IDCARD（这条链路不针对任何已建档人员），
+     * 事后按月看 label 分布，就知道误拒是集中在逆光还是脸太小。
+     *
+     * @param file     参保人手持身份证照片（本人面部与证件需同框）
+     * @param scene    ASSESSOR 评估签到 / WORKER 护工签到，留痕按场景分别统计
+     * @param bizId    业务单据号（评估任务号 / 服务工单号）
+     * @param operator 操作人（评估员 / 护工）
+     */
+    @PostMapping("/hold-liveness")
+    public Map<String, Object> holdLiveness(@RequestParam("file") MultipartFile file,
+                                            @RequestParam(value = "scene", defaultValue = "ASSESSOR") String scene,
+                                            @RequestParam(value = "bizId", required = false) String bizId,
+                                            @RequestParam(value = "operator", required = false) String operator)
+            throws IOException {
+        long t0 = System.currentTimeMillis();
+        String sc = normScene(scene);
+        if (file == null || file.isEmpty()) {
+            return ok(fail("请拍摄参保人手持身份证照片"));
+        }
+
+        FaceAnalysis a = engine.analyze(file.getBytes());
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("faceCount", a.faceCount());
+        if (a.quality() != null) {
+            data.put("quality", qualityMap(a.quality()));
+        }
+        data.put("liveness", livenessMap(a.liveness()));
+
+        // 人证同框是这个环节的前提：人脸数为 0 说明只拍了证件，等同于没拍
+        if (!a.hasFace()) {
+            String reason = "未检测到人脸：请参保人本人面部与身份证同时入镜，不要只拍证件";
+            data.putAll(fail(reason));
+            recordHold(sc, bizId, operator, false, null, null, reason, t0);
+            return ok(data);
+        }
+
+        LivenessResult live = a.liveness();
+        if (live == null || !live.supported()) {
+            String reason = live == null ? "活体判定未返回结果" : live.reason();
+            data.putAll(fail(reason));
+            recordHold(sc, bizId, operator, false, null, null, reason, t0);
+            return ok(data);
+        }
+
+        FaceQuality q = a.quality();
+        String qualityWarn = q == null || q.acceptable() ? null : String.join("；", q.warnings());
+
+        if (!live.live()) {
+            String reason = switch (String.valueOf(live.label())) {
+                case "PRINT_ATTACK" -> "疑似翻拍纸质照片：请参保人本人持证件现场拍摄";
+                case "REPLAY_ATTACK" -> "疑似翻拍手机或屏幕：请参保人本人持证件现场拍摄";
+                default -> "活体检测未通过，请参保人本人持证件现场拍摄";
+            };
+            data.putAll(fail(reason));
+            data.put("qualityWarn", qualityWarn);
+            recordHold(sc, bizId, operator, false, live, qualityWarn, reason, t0);
+            return ok(data);
+        }
+
+        data.put("pass", true);
+        data.put("decision", "PASS");
+        data.put("reason", "活体通过");
+        data.put("qualityWarn", qualityWarn);
+        recordHold(sc, bizId, operator, true, live, qualityWarn, "活体通过", t0);
+        return ok(data);
+    }
+
+    /**
+     * 手持身份证活体的留痕。
+     *
+     * <p>与核验共用一个 TSV：这条链路不做比对，cosine/threshold 恒为 null，
+     * 事后统计靠 scene + label 两个字段就能定位现场问题出在哪。
+     */
+    private void recordHold(String scene, String bizId, String operator, boolean pass,
+                            LivenessResult live, String qualityWarn, String reason, long t0) {
+        try {
+            verifyLog.append(new FaceVerifyLog.Entry(
+                    java.time.LocalDateTime.now()
+                            .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")),
+                    "HOLD_IDCARD",
+                    scene,
+                    bizId == null ? "" : bizId,
+                    operator == null ? "" : operator,
+                    pass,
+                    null,
+                    null,
+                    live == null ? "UNSUPPORTED" : live.label(),
+                    live == null ? null : Double.valueOf(live.liveScore()),
+                    qualityWarn,
+                    reason,
+                    System.currentTimeMillis() - t0));
+        } catch (Exception e) {
+            log.warn("手持身份证活体留痕写入失败：{}", e.getMessage());
+        }
+    }
+
     /* ==================== 核验 ==================== */
 
     /**
