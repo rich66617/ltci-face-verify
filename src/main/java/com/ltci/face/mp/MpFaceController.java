@@ -210,6 +210,98 @@ public class MpFaceController {
     /* ==================== 建档 ==================== */
 
     /**
+     * 拍完就地体检（2026-11-26）—— 只检测，不建档。
+     *
+     * <p>为什么需要它：{@link #enroll} 把人拒了是在<b>提交之后</b>。用户已经拍完身份证、
+     * 填完重采原因，点下去才知道不行；看到的又是服务端原文
+     * （「活体未通过，建档必须本人现场拍摄（疑似纸质照片）」），分不清是反光、是拿屏幕拍、
+     * 还是脸太小，只能瞎猜着反复试。翻拍屏幕被拒之后用户根本不知道「别对着电脑」这件事。
+     *
+     * <p>这个方法只回答「这一张行不行、不行是哪个问题」，<b>不写任何库</b>：
+     * 不建底照、不写核验留痕、不落原图、不占版本号。所以可以每按一次快门就调一次。
+     *
+     * <p>判定口径与 {@link #enroll} 的前三道闸逐条对齐（人脸数 → 活体 → 画质），
+     * 顺序也一致：这里放行的照片，enroll 不会因为同一原因再拒一次。
+     * 唯一的差别是重复照片只在传了 userId 时查（查库是读操作，不写）。
+     *
+     * @param file   刚拍的一张，仅相机
+     * @param userId 可选；传了就顺带查「这张有没有被别人先占」
+     * @return 与 enroll 同形：{pass, reason, blockedBy, quality, liveness}，
+     *         前端不用为它写第二套解析逻辑
+     */
+    @PostMapping("/check")
+    public Map<String, Object> check(@RequestParam("file") MultipartFile file,
+                                     @RequestParam(value = "userId", required = false) String userId)
+            throws IOException {
+        if (file == null || file.isEmpty()) {
+            return ok(fail("请拍摄人脸照片"));
+        }
+        // 与 enroll 不同：这里不抛 MissingUserIdException。拍完就检是拍照流程的附属动作，
+        // 账号信息还没加载完也得能检，缺 userId 只是跳过「重复照片」这一项。
+        String uid = (userId == null || userId.isBlank()) ? null : userId.trim();
+
+        byte[] bytes = file.getBytes();
+        FaceAnalysis a;
+        try {
+            a = engine.analyze(bytes);
+        } catch (RuntimeException e) {
+            log.warn("预检图片解码失败 uid={} size={} 原因={}", uid, bytes.length, e.getMessage());
+            return ok(fail("图片无法解码，请用相机重新拍摄"));
+        }
+
+        if (!a.hasFace()) {
+            // 与 enroll 一样留证据：预览正常但服务端看不到脸，多半是压缩、EXIF 旋转或只拍了半张
+            String saved = dumpDebugImage(uid, "check", bytes);
+            log.warn("预检未检出人脸 uid={} 字节={}KB 实际尺寸={} faceCount={} score={} 已存={}",
+                    uid, bytes.length / 1024, describeSize(bytes), a.faceCount(), a.detectScore(), saved);
+            Map<String, Object> data = fail("未检测到人脸，请正对镜头、保证光线充足");
+            data.put("blockedBy", "NO_FACE");
+            return ok(data);
+        }
+        if (a.faceCount() > 1) {
+            Map<String, Object> data = fail("画面中有多张人脸，请确保只有本人入镜");
+            data.put("blockedBy", "MULTI_FACE");
+            return ok(data);
+        }
+
+        // 闸一：活体。屏幕翻拍 / 相纸翻拍都在这里拦，label 是 PRINT_ATTACK / REPLAY_ATTACK
+        LivenessResult live = a.liveness();
+        boolean liveOk = live != null && live.live();
+        if (engine.supportsLiveness() && !liveOk) {
+            Map<String, Object> data = fail("活体未通过，这张不是现场拍的真脸（" + labelCn(live) + "）");
+            data.put("liveness", livenessMap(live));
+            data.put("blockedBy", "LIVENESS");
+            return ok(data);
+        }
+
+        // 闸二：画质。逆光/偏暗/糊/脸小，warnings 里是给人看的中文
+        FaceQuality q = a.quality();
+        if (q != null && !q.acceptable()) {
+            Map<String, Object> data = fail("照片画质不足，请调整光线、靠近一些后重拍");
+            data.put("quality", qualityMap(q));
+            data.put("blockedBy", "QUALITY");
+            return ok(data);
+        }
+
+        // 闸三：同一张照片不能给两个账号建档。只读，不占位
+        if (uid != null) {
+            String takenBy = templates.findOtherByImageHash(FrameHash.sha256Hex(bytes), uid);
+            if (takenBy != null) {
+                Map<String, Object> data = fail("该照片已被其他账号用于实名建档，请本人现场重拍（不能复用他人照片）");
+                data.put("blockedBy", "DUPLICATE_PHOTO");
+                return ok(data);
+            }
+        }
+
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("pass", true);
+        data.put("reason", "照片合格");
+        data.put("quality", qualityMap(q));
+        data.put("liveness", livenessMap(live));
+        return ok(data);
+    }
+
+    /**
      * 建档 / 换底照。
      * <p>
      * 三道闸，缺一不可：
@@ -323,6 +415,126 @@ public class MpFaceController {
         data.put("costMs", a.costMs());
         log.info("建档完成 uid={} version={} source={} operator={} pose={} sample={}",
                 uid, tpl.version(), tpl.source(), tpl.operator(), pose, samplePath);
+        return ok(data);
+    }
+
+    /* ==================== 预建档（暂存）→ 转正 ==================== */
+
+    /**
+     * 预建档：一次跑完「三道闸 + 特征提取 + 暂存」（2026-11-27）。
+     *
+     * <p><b>为什么不复用 {@link #enroll}</b>：enroll 直接写正式底照，提交申请时就把现行底照换了 ——
+     * 审核还没做，底照先变了，等于审核形同虚设。这里写的是 {@code user_type='MP_PENDING'} 的暂存记录，
+     * 核验只认 {@code MP}，所以暂存期间现行底照照常使用。
+     *
+     * <p><b>为什么把特征放在这一步算</b>：这是整条链路唯一会因「照片本身」失败的环节，
+     * 而此刻申请人就在现场，失败了重拍成本最低。经办点「通过」只剩「把暂存切成正式」，
+     * 一条 UPDATE，不会因为 8090 抖动或照片问题失败。
+     *
+     * <p>判定口径与 {@link #enroll} 的前三道闸逐条对齐（人脸数 → 活体 → 画质 → 重复照片），
+     * 唯一差别是最后不写正式底照，而是写暂存。
+     */
+    @PostMapping("/enroll-preview")
+    public Map<String, Object> enrollPreview(@RequestParam("file") MultipartFile file,
+                                             @RequestParam(value = "userId", required = false) String userId,
+                                             @RequestParam(value = "source", defaultValue = "REAPPLY") String source,
+                                             @RequestParam(value = "operator", required = false) String operator)
+            throws IOException {
+        if (file == null || file.isEmpty()) {
+            return ok(fail("请拍摄人脸照片"));
+        }
+        String uid = uid(userId);
+        byte[] bytes = file.getBytes();
+        FaceAnalysis a;
+        try {
+            a = engine.analyze(bytes);
+        } catch (RuntimeException e) {
+            log.warn("预建档图片解码失败 uid={} size={} 原因={}", uid, bytes.length, e.getMessage());
+            return ok(fail("图片无法解码，请用相机重新拍摄"));
+        }
+        if (!a.hasFace()) {
+            String saved = dumpDebugImage(uid, "preview", bytes);
+            log.warn("预建档未检出人脸 uid={} 字节={}KB 实际尺寸={} faceCount={} score={} 已存={}",
+                    uid, bytes.length / 1024, describeSize(bytes), a.faceCount(), a.detectScore(), saved);
+            Map<String, Object> data = fail("未检测到人脸，请正对镜头、保证光线充足");
+            data.put("blockedBy", "NO_FACE");
+            return ok(data);
+        }
+        if (a.faceCount() > 1) {
+            Map<String, Object> data = fail("画面中有多张人脸，请确保只有本人入镜");
+            data.put("blockedBy", "MULTI_FACE");
+            return ok(data);
+        }
+        LivenessResult live = a.liveness();
+        boolean liveOk = live != null && live.live();
+        if (engine.supportsLiveness() && !liveOk) {
+            Map<String, Object> data = fail("活体未通过，这张不是现场拍的真脸（" + labelCn(live) + "）");
+            data.put("liveness", livenessMap(live));
+            data.put("blockedBy", "LIVENESS");
+            return ok(data);
+        }
+        FaceQuality q = a.quality();
+        if (q != null && !q.acceptable()) {
+            Map<String, Object> data = fail("照片画质不足，请调整光线、靠近一些后重拍");
+            data.put("quality", qualityMap(q));
+            data.put("blockedBy", "QUALITY");
+            return ok(data);
+        }
+        String imageHash = FrameHash.sha256Hex(bytes);
+        String takenBy = templates.findOtherByImageHash(imageHash, uid);
+        if (takenBy != null) {
+            Map<String, Object> data = fail("该照片已被其他账号用于实名建档，请本人现场重拍（不能复用他人照片）");
+            data.put("blockedBy", "DUPLICATE_PHOTO");
+            return ok(data);
+        }
+
+        templates.savePending(uid, a.embedding(), engine.name(), source, operator, imageHash);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("pass", true);
+        data.put("reason", "照片合格，已暂存待审核");
+        data.put("pending", true);
+        data.put("userId", uid);
+        data.put("source", source);
+        data.put("quality", qualityMap(q));
+        data.put("liveness", livenessMap(live));
+        data.put("costMs", a.costMs());
+        log.info("预建档暂存 uid={} source={} operator={}", uid, source, operator);
+        return ok(data);
+    }
+
+    /**
+     * 暂存转正式底照（经办审核通过时由主后端调用）。
+     *
+     * <p>不接收文件、不跑算法：只把 {@code MP_PENDING} 那条的特征写到 {@code MP} 上。
+     * 所以这一步不存在「照片不合格」这种失败，只有「没有暂存」——调用方据此回退。
+     */
+    @PostMapping("/promote")
+    public Map<String, Object> promote(@RequestParam("userId") String userId,
+                                       @RequestParam(value = "operator", required = false) String operator) {
+        String uid = uid(userId);
+        FaceTemplateStore.Template tpl = templates.promote(uid, operator);
+        if (tpl == null) {
+            Map<String, Object> data = fail("没有可用的暂存底照");
+            data.put("blockedBy", "NO_PENDING");
+            return ok(data);
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("pass", true);
+        data.put("promoted", true);
+        data.put("userId", uid);
+        data.put("version", tpl.version());
+        data.put("source", tpl.source());
+        data.put("operator", tpl.operator());
+        return ok(data);
+    }
+
+    /** 丢掉暂存（申请被驳回时调用，避免过期特征长期留着） */
+    @DeleteMapping("/pending")
+    public Map<String, Object> discardPending(@RequestParam("userId") String userId) {
+        String uid = uid(userId);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("userId", uid);
+        data.put("removed", templates.discardPending(uid));
         return ok(data);
     }
 

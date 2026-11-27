@@ -89,8 +89,20 @@ public class FaceTemplateStore {
     private final JdbcTemplate jdbc;
     private final AesGcmCipher cipher;
     private final Map<String, Template> store = new ConcurrentHashMap<>();
+    /** file 模式下的暂存区（mysql 模式写库里另一条 user_type，不占这里） */
+    private final Map<String, Template> pendingStore = new ConcurrentHashMap<>();
     /** 库里有没有 image_hash 列（原图查重用）。没有就自动补，补不上就关掉查重。 */
     private boolean hasImageHash;
+
+    /**
+     * 暂存底照的 user_type 后缀（2026-11-27）。
+     *
+     * <p><b>为什么用后缀而不是加一列</b>：{@code ltci_face_record} 有唯一键
+     * {@code uk_user(user_id, user_type)}，一个账号只能有一条。加 status 或 deleted 做暂存会和
+     * 现行底照抢同一行；把 user_type 换成 {@code MP_PENDING} 则两条记录并存、互不影响，
+     * 而所有核验查询只认 {@link #userType}（MP），暂存天然不会被拿来比对。
+     */
+    private static final String PENDING_SUFFIX = "_PENDING";
 
     public FaceTemplateStore(@Value("${face.mp.store:file}") String mode,
                              @Value("${face.mp.template-file:face-templates.tsv}") String file,
@@ -284,7 +296,7 @@ public class FaceTemplateStore {
     public Template save(String userId, float[] embedding, String algo, String source, String operator,
                          String imageHash) {
         if (isMysql()) {
-            return saveMysql(userId, embedding, algo, source, operator, imageHash);
+            return saveMysqlAs(userType, userId, embedding, algo, source, operator, imageHash);
         }
         Template old = store.get(userId);
         int version = old == null ? 1 : old.version() + 1;
@@ -298,8 +310,13 @@ public class FaceTemplateStore {
         return t;
     }
 
-    private Template saveMysql(String userId, float[] embedding, String algo, String source, String operator,
-                               String imageHash) {
+    /**
+     * 按指定 user_type 落库。正式底照传 {@link #userType}，暂存传 {@link #pendingType()}。
+     *
+     * @param ut 目标记录族（MP / MP_PENDING），决定唯一键落在哪一条上
+     */
+    private Template saveMysqlAs(String ut, String userId, float[] embedding, String algo, String source,
+                                 String operator, String imageHash) {
         String src = blankTo(source, "ONSITE");
         String op = blankTo(operator, "-");
         byte[] encrypted = cipher.encrypt(toBytes(embedding));
@@ -310,7 +327,7 @@ public class FaceTemplateStore {
                         + "WHERE user_id = ? AND user_type = ? ORDER BY id DESC LIMIT 1",
                 (rs, i) -> new Row(rs.getLong("id"), rs.getInt("version"), rs.getInt("deleted"),
                         rs.getBytes("embedding")),
-                userId, userType);
+                userId, ut);
 
         long recordId;
         int version;
@@ -331,7 +348,7 @@ public class FaceTemplateStore {
                                         + "VALUES(?,?,?,?,?,?,1,1,NOW(),NOW())",
                         Statement.RETURN_GENERATED_KEYS);
                 ps.setString(1, userId);
-                ps.setString(2, userType);
+                ps.setString(2, ut);
                 ps.setBytes(3, encrypted);
                 ps.setString(4, algo);
                 ps.setString(5, src);
@@ -363,7 +380,7 @@ public class FaceTemplateStore {
                             : new Object[] {encrypted, algo, src, op, version, recordId});
         }
 
-        insertLog(recordId, userId, event, src, op, version, hash, null);
+        insertLog(recordId, ut, userId, event, src, op, version, hash, null);
         log.info("{} uid={} version={} source={} operator={} 存储=MySQL",
                 "ENROLL".equals(event) ? "建档" : "换底照", userId, version, src, op);
         return new Template(userId, embedding, algo, TS.format(Instant.now()), src, op, version);
@@ -395,18 +412,105 @@ public class FaceTemplateStore {
         Row row = rows.get(0);
         jdbc.update("UPDATE ltci_face_record SET deleted = 1, status = 0, updated_at = NOW() WHERE id = ?",
                 row.id());
-        insertLog(row.id(), userId, "DELETE", null, null, row.version(),
+        insertLog(row.id(), userType, userId, "DELETE", null, null, row.version(),
                 sha256Hex(cipher.decrypt(row.embedding())), "用户注销或撤回同意");
         log.info("删档 uid={} 存储=MySQL", userId);
         return true;
     }
 
-    private void insertLog(long recordId, String userId, String event, String source, String operator,
+    /************************ 暂存 → 转正（2026-11-27） ************************/
+
+    private String pendingType() {
+        return userType + PENDING_SUFFIX;
+    }
+
+    /**
+     * 暂存一条底照特征（重采申请提交时用）。
+     *
+     * <p><b>为什么要暂存</b>：老人提交申请时人就在现场，这时算特征、跑活体，不合格当场重拍，
+     * 成本最低。等到经办点「通过」再建档，一旦 8090 抖动，经办审不下去，界面只能让老人重拍 ——
+     * 为了服务抖一下再跑一趟，是冤枉人。
+     *
+     * <p>暂存写在 {@code user_type='MP_PENDING'} 上，核验只查 {@code MP}，所以暂存期间
+     * 现行底照照常使用，暂存也不会被拿去比对。
+     */
+    @Transactional
+    public Template savePending(String userId, float[] embedding, String algo, String source, String operator,
+                                String imageHash) {
+        if (isMysql()) {
+            return saveMysqlAs(pendingType(), userId, embedding, algo, source, operator, imageHash);
+        }
+        Template t = new Template(userId, embedding, algo, TS.format(Instant.now()),
+                blankTo(source, "REAPPLY"), blankTo(operator, "-"), 0);
+        pendingStore.put(userId, t);
+        return t;
+    }
+
+    /** 有没有待转正的暂存特征 */
+    public boolean hasPending(String userId) {
+        if (isMysql()) {
+            Integer n = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM ltci_face_record WHERE user_id = ? AND user_type = ? AND deleted = 0",
+                    Integer.class, userId, pendingType());
+            return n != null && n > 0;
+        }
+        return pendingStore.containsKey(userId);
+    }
+
+    /**
+     * 暂存转正式底照（经办审核通过时调用）。
+     *
+     * <p>只做「读一条暂存 → 写一条正式 → 停用暂存」，<b>不跑算法、不涉及活体</b>，
+     * 因此不会因为照片本身失败。版本号沿用正式底照的递增逻辑。
+     *
+     * @return 转正后的档案；没有暂存时返回 null（调用方回退到现场建档路径）
+     */
+    @Transactional
+    public Template promote(String userId, String operator) {
+        if (!isMysql()) {
+            Template p = pendingStore.remove(userId);
+            if (p == null) {
+                return null;
+            }
+            return save(userId, p.embedding(), p.algo(), p.source(), blankTo(operator, p.operator()), null);
+        }
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT id, embedding, algo, source, image_hash FROM ltci_face_record "
+                        + "WHERE user_id = ? AND user_type = ? AND deleted = 0 ORDER BY id DESC LIMIT 1",
+                userId, pendingType());
+        if (rows.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> r = rows.get(0);
+        long pendingId = ((Number) r.get("id")).longValue();
+        float[] embedding = fromBytes(cipher.decrypt((byte[]) r.get("embedding")));
+        String algo = r.get("algo") == null ? null : String.valueOf(r.get("algo"));
+        String src = r.get("source") == null ? "REAPPLY" : String.valueOf(r.get("source"));
+        String hash = r.get("image_hash") == null ? null : String.valueOf(r.get("image_hash"));
+
+        Template t = saveMysqlAs(userType, userId, embedding, algo, src, blankTo(operator, "-"), hash);
+        jdbc.update("UPDATE ltci_face_record SET deleted = 1, status = 0, updated_at = NOW() WHERE id = ?",
+                pendingId);
+        log.info("暂存转正 uid={} version={} source={} operator={}", userId, t.version(), t.source(), t.operator());
+        return t;
+    }
+
+    /** 丢掉暂存（申请被驳回时调用，避免过期特征长期躺着） */
+    public boolean discardPending(String userId) {
+        if (isMysql()) {
+            int n = jdbc.update("UPDATE ltci_face_record SET deleted = 1, status = 0, updated_at = NOW() "
+                    + "WHERE user_id = ? AND user_type = ? AND deleted = 0", userId, pendingType());
+            return n > 0;
+        }
+        return pendingStore.remove(userId) != null;
+    }
+
+    private void insertLog(long recordId, String ut, String userId, String event, String source, String operator,
                            int version, String embeddingHash, String reason) {
         jdbc.update("INSERT INTO ltci_face_record_log"
                         + "(record_id, user_id, user_type, event, source, operator_id, version, embedding_hash, reason) "
                         + "VALUES(?,?,?,?,?,?,?,?,?)",
-                recordId, userId, userType, event, source, operator, version, embeddingHash, reason);
+                recordId, userId, ut, event, source, operator, version, embeddingHash, reason);
     }
 
     /************************ 文件模式（演示/离线） ************************/
