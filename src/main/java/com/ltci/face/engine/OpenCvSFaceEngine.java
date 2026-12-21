@@ -217,7 +217,14 @@ public class OpenCvSFaceEngine implements FaceEngine {
 
             // 活体判定用 work 坐标系下的原始框，避免缩放换算误差
             int[] workBox = {(int) row[0], (int) row[1], (int) row[2], (int) row[3]};
-            FaceQuality quality = evaluate(work, workBox, boxW, faceCount);
+
+            // 朝向判定：YuNet 的 5 个关键点是右眼、左眼、鼻尖、左右嘴角。
+            // 正脸两眼间距约占脸宽 0.46、鼻尖几乎在两眼中点；侧脸/半张脸时一只眼几乎看不见，
+            // 眼距掉到 0.3 以下，鼻尖明显偏向一侧（实测侧脸 0.07 / 0.225）。用它拦侧脸建档。
+            double eyeDist = Math.hypot(row[4] - row[6], row[5] - row[7]);
+            double eyeRatio = row[2] > 0 ? eyeDist / row[2] : 1;
+            double noseRatio = row[2] > 0 ? Math.abs(row[8] - (row[4] + row[6]) / 2.0) / row[2] : 0;
+            FaceQuality quality = evaluate(work, workBox, boxW, faceCount, eyeRatio, noseRatio);
 
             LivenessResult liveness = livenessDetector.predict(work, workBox);
             long tLive = System.currentTimeMillis();
@@ -344,7 +351,8 @@ public class OpenCvSFaceEngine implements FaceEngine {
         return best;
     }
 
-    private FaceQuality evaluate(Mat bgr, int[] box, int faceWidth, int faceCount) {
+    private FaceQuality evaluate(Mat bgr, int[] box, int faceWidth, int faceCount,
+                                 double eyeRatio, double noseRatio) {
         List<String> warnings = new ArrayList<>();
 
         // 亮度和清晰度都在人脸 ROI 上算，不看整图。
@@ -366,6 +374,23 @@ public class OpenCvSFaceEngine implements FaceEngine {
         }
         if (faceCount > 1) {
             warnings.add("检测到多张人脸，已取最大的一张");
+        }
+
+        // 侧脸/半张脸朝向判定：眼距占脸宽太低（一只眼看不见）或鼻尖明显偏离两眼中点。
+        // 正脸实测 0.46 / 0.03，侧脸实测 0.07 / 0.225，阈值取中间留余量。
+        if (eyeRatio < 0.30 || noseRatio > 0.13) {
+            warnings.add("请正对镜头，拍完整正脸（不能侧脸或半张脸）");
+        }
+
+        // 脸被画面边缘裁切（半张脸）： YuNet 会把残缺的脸也检出来，光靠亮度/锐度/脸宽挡不住，
+        // 必须在框贴边时拒掉。判定用 work 坐标系：框离任一边的距离小于脸框宽的 6% 即视为被裁。
+        // 侧脸只要整张脸还在画面里，框四边都有余量，不会被这条误伤。
+        int bw = box[2], bh = box[3];
+        int margin = (int) (Math.min(bw, bh) * 0.06);
+        if (box[0] <= margin || box[1] <= margin
+                || bgr.cols() - (box[0] + bw) <= margin
+                || bgr.rows() - (box[1] + bh) <= margin) {
+            warnings.add("只拍到半张脸，请把整张脸都拍进画面");
         }
 
         return new FaceQuality(brightness, sharpness, faceWidth, warnings);
