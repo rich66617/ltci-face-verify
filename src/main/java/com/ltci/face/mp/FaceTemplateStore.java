@@ -86,6 +86,8 @@ public class FaceTemplateStore {
     private final Path file;
     private final Path historyFile;
     private final String userType;
+    /** 跨账号人脸特征查重阈值：与核验通过线一致，达到即视为同一张脸 */
+    private final float faceMatchThreshold;
     private final JdbcTemplate jdbc;
     private final AesGcmCipher cipher;
     private final Map<String, Template> store = new ConcurrentHashMap<>();
@@ -108,12 +110,14 @@ public class FaceTemplateStore {
                              @Value("${face.mp.template-file:face-templates.tsv}") String file,
                              @Value("${face.mp.template-history-file:face-templates.history.tsv}") String historyFile,
                              @Value("${face.mp.user-type:MP}") String userType,
+                             @Value("${face.match-threshold:0.363}") float faceMatchThreshold,
                              DataSource dataSource,
                              AesGcmCipher cipher) {
         this.mode = normalizeMode(mode);
         this.file = Paths.get(file);
         this.historyFile = Paths.get(historyFile);
         this.userType = (userType == null || userType.isBlank()) ? DEFAULT_USER_TYPE : userType.trim();
+        this.faceMatchThreshold = faceMatchThreshold;
         this.jdbc = isMysql() ? new JdbcTemplate(dataSource) : null;
         this.cipher = cipher;
     }
@@ -209,6 +213,97 @@ public class FaceTemplateStore {
             log.warn("原图查重失败（不影响建档）：{}", e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * 按人脸特征跨账号查重（2026-12-23）。
+     *
+     * <p><b>补的是什么洞</b>：原图哈希只能挡住「同一张照片文件」被两个账号复用；
+     * 同一个人换一张重拍的照片，哈希不同就能再给另一个账号建档，核验又只跟本账号底照 1:1 比，
+     * 等于一张脸可以绑多个账号。这里把新特征与库里所有有效底照（正式 MP + 暂存 MP_PENDING）
+     * 做 1:N 比对，相似度达到核验通过线即视为同一张脸，拒绝给其他账号建档。
+     *
+     * <p>排除本人：同一个人换底照不受影响。库不可用或比对异常时返回 null（查重是附加防线，不挡死建档）。
+     *
+     * @return 相似度最高且达到阈值的其他账号；没有则 null
+     */
+    public FaceMatch findOtherByFace(float[] embedding, String excludeUserId, float threshold) {
+        if (embedding == null || embedding.length == 0) {
+            return null;
+        }
+        try {
+            FaceMatch best = null;
+            if (isMysql()) {
+                List<Map<String, Object>> rows = jdbc.queryForList(
+                        "SELECT user_id, embedding FROM ltci_face_record WHERE user_type IN (?, ?) "
+                                + "AND deleted = 0 AND user_id <> ?",
+                        userType, pendingType(), excludeUserId);
+                for (Map<String, Object> r : rows) {
+                    Object enc = r.get("embedding");
+                    if (!(enc instanceof byte[] bytes) || bytes.length == 0) {
+                        continue;
+                    }
+                    float[] other;
+                    try {
+                        other = fromBytes(cipher.decrypt(bytes));
+                    } catch (RuntimeException e) {
+                        continue;
+                    }
+                    if (other.length != embedding.length) {
+                        continue;
+                    }
+                    double cos = cosine(embedding, other);
+                    if (cos >= threshold && (best == null || cos > best.cosine())) {
+                        best = new FaceMatch(String.valueOf(r.get("user_id")), cos);
+                    }
+                }
+                return best;
+            }
+            for (Template t : store.values()) {
+                if (excludeUserId != null && excludeUserId.equals(t.userId())) {
+                    continue;
+                }
+                double cos = cosine(embedding, t.embedding());
+                if (cos >= threshold && (best == null || cos > best.cosine())) {
+                    best = new FaceMatch(t.userId(), cos);
+                }
+            }
+            for (Template t : pendingStore.values()) {
+                if (excludeUserId != null && excludeUserId.equals(t.userId())) {
+                    continue;
+                }
+                double cos = cosine(embedding, t.embedding());
+                if (cos >= threshold && (best == null || cos > best.cosine())) {
+                    best = new FaceMatch(t.userId(), cos);
+                }
+            }
+            return best;
+        } catch (RuntimeException e) {
+            log.warn("人脸特征查重失败（不影响建档）：{}", e.getMessage());
+            return null;
+        }
+    }
+
+    /** 跨账号人脸查重命中结果：占用账号与相似度 */
+    public record FaceMatch(String userId, double cosine) {
+    }
+
+    /** 跨账号人脸查重命中时的统一提示（不透露占用账号是谁） */
+    public static String duplicateFaceMessage(FaceMatch match) {
+        return "该人脸已绑定其他账号（相似度 " + Math.round(match.cosine() * 100) + "%），一人只能绑定一个账号";
+    }
+
+    private static double cosine(float[] a, float[] b) {
+        double dot = 0, na = 0, nb = 0;
+        for (int i = 0; i < a.length; i++) {
+            dot += a[i] * b[i];
+            na += a[i] * a[i];
+            nb += b[i] * b[i];
+        }
+        if (na == 0 || nb == 0) {
+            return 0;
+        }
+        return dot / (Math.sqrt(na) * Math.sqrt(nb));
     }
 
     private void loadFile() {
@@ -472,6 +567,11 @@ public class FaceTemplateStore {
             if (p == null) {
                 return null;
             }
+            FaceMatch dup = findOtherByFace(p.embedding(), userId, faceMatchThreshold);
+            if (dup != null) {
+                pendingStore.put(userId, p);
+                throw new IllegalStateException(duplicateFaceMessage(dup));
+            }
             return save(userId, p.embedding(), p.algo(), p.source(), blankTo(operator, p.operator()), null);
         }
         List<Map<String, Object>> rows = jdbc.queryForList(
@@ -488,6 +588,10 @@ public class FaceTemplateStore {
         String src = r.get("source") == null ? "REAPPLY" : String.valueOf(r.get("source"));
         String hash = r.get("image_hash") == null ? null : String.valueOf(r.get("image_hash"));
 
+        FaceMatch dup = findOtherByFace(embedding, userId, faceMatchThreshold);
+        if (dup != null) {
+            throw new IllegalStateException(duplicateFaceMessage(dup));
+        }
         Template t = saveMysqlAs(userType, userId, embedding, algo, src, blankTo(operator, "-"), hash);
         jdbc.update("UPDATE ltci_face_record SET deleted = 1, status = 0, updated_at = NOW() WHERE id = ?",
                 pendingId);

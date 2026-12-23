@@ -387,6 +387,16 @@ public class MpFaceController {
             data.put("blockedBy", "DUPLICATE_PHOTO");
             return ok(data);
         }
+        // 闸四：同一张脸不能给两个账号建档（2026-12-23）。原图哈希挡不住「同一人换张照片重拍」，
+        // 这里按特征 1:N 比对库里所有有效底照（含暂存），达到核验通过线即拒绝。
+        FaceTemplateStore.FaceMatch faceTaken = templates.findOtherByFace(a.embedding(), uid, matchThreshold);
+        if (faceTaken != null) {
+            log.warn("建档被拒：人脸已绑定其他账号 uid={} 占用者={} 相似度={}", uid, faceTaken.userId(),
+                    round(faceTaken.cosine()));
+            Map<String, Object> data = fail(FaceTemplateStore.duplicateFaceMessage(faceTaken));
+            data.put("blockedBy", "DUPLICATE_FACE");
+            return ok(data);
+        }
 
         boolean replaced = templates.exists(uid);
         FaceTemplateStore.Template tpl = templates.save(uid, a.embedding(), engine.name(), source, operator,
@@ -487,6 +497,15 @@ public class MpFaceController {
             data.put("blockedBy", "DUPLICATE_PHOTO");
             return ok(data);
         }
+        // 同一张脸不能给两个账号建档（2026-12-23）：正式底照和暂存底照都参与 1:N 查重
+        FaceTemplateStore.FaceMatch faceTaken = templates.findOtherByFace(a.embedding(), uid, matchThreshold);
+        if (faceTaken != null) {
+            log.warn("预建档被拒：人脸已绑定其他账号 uid={} 占用者={} 相似度={}", uid, faceTaken.userId(),
+                    round(faceTaken.cosine()));
+            Map<String, Object> data = fail(FaceTemplateStore.duplicateFaceMessage(faceTaken));
+            data.put("blockedBy", "DUPLICATE_FACE");
+            return ok(data);
+        }
 
         templates.savePending(uid, a.embedding(), engine.name(), source, operator, imageHash);
         Map<String, Object> data = new LinkedHashMap<>();
@@ -512,7 +531,16 @@ public class MpFaceController {
     public Map<String, Object> promote(@RequestParam("userId") String userId,
                                        @RequestParam(value = "operator", required = false) String operator) {
         String uid = uid(userId);
-        FaceTemplateStore.Template tpl = templates.promote(uid, operator);
+        FaceTemplateStore.Template tpl;
+        try {
+            tpl = templates.promote(uid, operator);
+        } catch (IllegalStateException e) {
+            // 转正时兜底查重：暂存期间该人脸可能已被其他账号绑定（2026-12-23）
+            log.warn("暂存转正被拒 uid={} 原因={}", uid, e.getMessage());
+            Map<String, Object> data = fail(e.getMessage());
+            data.put("blockedBy", "DUPLICATE_FACE");
+            return ok(data);
+        }
         if (tpl == null) {
             Map<String, Object> data = fail("没有可用的暂存底照");
             data.put("blockedBy", "NO_PENDING");
