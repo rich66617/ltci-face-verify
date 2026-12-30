@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -21,6 +22,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -71,6 +73,7 @@ public class MpFaceController {
     private final FaceTicketIssuer tickets;
     private final FaceReviewStore reviews;
     private final ActionLivenessService actionLiveness;
+    private final ActionTokenStore actionTokens;
     private final float matchThreshold;
     private final float reviewThreshold;
     private final float livenessThreshold;
@@ -94,6 +97,7 @@ public class MpFaceController {
                             FaceTicketIssuer tickets,
                             FaceReviewStore reviews,
                             ActionLivenessService actionLiveness,
+                            ActionTokenStore actionTokens,
                             @Value("${face.match-threshold:0.363}") float matchThreshold,
                             @Value("${face.review-threshold:0.40}") float reviewThreshold,
                             @Value("${face.liveness.threshold:0.5}") float livenessThreshold,
@@ -107,6 +111,7 @@ public class MpFaceController {
         this.tickets = tickets;
         this.reviews = reviews;
         this.actionLiveness = actionLiveness;
+        this.actionTokens = actionTokens;
         this.matchThreshold = matchThreshold;
         this.reviewThreshold = reviewThreshold;
         this.livenessThreshold = livenessThreshold;
@@ -329,12 +334,28 @@ public class MpFaceController {
                                       @RequestParam(value = "operator", required = false) String operator,
                                       @RequestParam(value = "pose", defaultValue = "front") String pose,
                                       @RequestParam(value = "keepSample", defaultValue = "false") boolean keepSample,
-                                      @RequestParam(value = "skipLiveness", defaultValue = "false") boolean skipLiveness)
+                                      @RequestParam(value = "skipLiveness", defaultValue = "false") boolean skipLiveness,
+                                      @RequestParam(value = "actionToken", required = false) String actionToken)
             throws IOException {
         if (file == null || file.isEmpty()) {
             return ok(fail("请拍摄人脸照片"));
         }
         String uid = uid(userId);
+        // 小程序自助建档（source=SELF）必须先完成随机眨眼/摇头动作活体：
+        // /action-liveness/verify 通过才发一次性令牌，/enroll 验过并当场销毁。
+        // 直接调接口绕过前端的在这里挡住；管理后台/经办现场采集（ONSITE/REMOTE/ID_CARD）
+        // 不带令牌，保持原链路不变。
+        if ("SELF".equalsIgnoreCase(source)) {
+            String passedAction = actionTokens.consume(actionToken);
+            if (passedAction == null) {
+                log.warn("小程序建档被拒：缺少有效动作活体令牌 uid={} token={}", uid,
+                        actionToken == null ? "(空)" : "(无效或已使用)");
+                Map<String, Object> data = fail("请先完成眨眼或摇头活体检测，通过后再提交采集照片");
+                data.put("blockedBy", "ACTION_LIVENESS");
+                return ok(data);
+            }
+            log.info("小程序建档动作活体令牌已核验 uid={} action={}", uid, passedAction);
+        }
         boolean skip = skipLive(skipLiveness);
         logUpload("建档", uid, file);
 
@@ -1457,9 +1478,10 @@ public class MpFaceController {
 
 
     /**
-     * 采集页动作活体：随机出「眨眨眼」或「摇摇头」（2026-12-30）。
+     * 动作活体出题：随机出「眨眨眼」或「摇摇头」（2026-12-30）。
      * <p>
-     * 仅用于真实照片采集测试页「通过才存图」，不进小程序业务链路。
+     * 小程序人脸采集建档与真实照片采集页共用：做完动作通过才发一次性令牌，
+     * 小程序 {@code /enroll(source=SELF)} 必须带令牌才落盘。
      */
     @GetMapping("/action-liveness/challenge")
     public Map<String, Object> actionChallenge() {
@@ -1467,7 +1489,7 @@ public class MpFaceController {
     }
 
     /**
-     * 采集页动作活体判定：连续多帧逐帧验静默活体 + 动作完成。
+     * 动作活体判定（多文件 multipart，采集页用）：连续多帧逐帧验静默活体 + 动作完成。
      * <p>
      * 任一面具/翻拍/无人脸帧直接拒；动作指标与逐帧明细一并返回便于调阈值。
      */
@@ -1489,6 +1511,44 @@ public class MpFaceController {
                 return ok(fail("读取动作帧失败，请重试"));
             }
         }
+        return actionResult(action, images, t0);
+    }
+
+    /**
+     * 动作活体判定（JSON + base64 帧，小程序用）。
+     * <p>
+     * uni.uploadFile 一次只能传一个文件，小程序相机逐帧取到的是本地临时路径，
+     * 读成 base64 后一次 POST 发过来，判定口径与 multipart 版本完全一致。
+     * 请求体：{@code {"action":"BLINK","frames":["/9j/4AAQ...", ...]}}。
+     */
+    @PostMapping("/action-liveness/verify-json")
+    public Map<String, Object> actionVerifyJson(@RequestBody Map<String, Object> body) {
+        long t0 = System.currentTimeMillis();
+        String action = body == null || body.get("action") == null ? "" : String.valueOf(body.get("action"));
+        Object raw = body == null ? null : body.get("frames");
+        if (!(raw instanceof List<?> list) || list.isEmpty()) {
+            return ok(fail("没有收到动作帧，请重试"));
+        }
+        List<byte[]> images = new ArrayList<>();
+        for (Object item : list) {
+            if (!(item instanceof String s) || s.isBlank()) {
+                return ok(fail("动作帧为空，请重试"));
+            }
+            try {
+                String b64 = s.trim();
+                int comma = b64.indexOf(',');
+                if (b64.startsWith("data:image/") && comma > 0) {
+                    b64 = b64.substring(comma + 1);
+                }
+                images.add(Base64.getDecoder().decode(b64));
+            } catch (IllegalArgumentException e) {
+                return ok(fail("动作帧格式错误，请重试"));
+            }
+        }
+        return actionResult(action, images, t0);
+    }
+
+    private Map<String, Object> actionResult(String action, List<byte[]> images, long t0) {
         ActionLivenessResult r = actionLiveness.evaluate(action, images);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("pass", r.pass());
@@ -1497,6 +1557,9 @@ public class MpFaceController {
         data.put("reason", r.reason());
         data.put("detail", r.detail());
         data.put("frames", ActionLivenessService.frameMaps(r));
+        if (r.pass()) {
+            data.put("actionToken", actionTokens.issue(r.action()));
+        }
         data.put("costMs", System.currentTimeMillis() - t0);
         return ok(data);
     }
