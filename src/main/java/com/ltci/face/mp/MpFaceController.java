@@ -2,8 +2,10 @@ package com.ltci.face.mp;
 
 import com.ltci.face.engine.FaceEngine;
 import com.ltci.face.engine.ImageFormat;
+import com.ltci.face.engine.model.ActionLivenessResult;
 import com.ltci.face.engine.model.FaceAnalysis;
 import com.ltci.face.engine.model.FaceQuality;
+import com.ltci.face.engine.model.IdCardFaceComparison;
 import com.ltci.face.engine.model.LivenessResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,6 +70,7 @@ public class MpFaceController {
     private final VideoSeenStore videoSeen;
     private final FaceTicketIssuer tickets;
     private final FaceReviewStore reviews;
+    private final ActionLivenessService actionLiveness;
     private final float matchThreshold;
     private final float reviewThreshold;
     private final float livenessThreshold;
@@ -90,6 +93,7 @@ public class MpFaceController {
                             VideoSeenStore videoSeen,
                             FaceTicketIssuer tickets,
                             FaceReviewStore reviews,
+                            ActionLivenessService actionLiveness,
                             @Value("${face.match-threshold:0.363}") float matchThreshold,
                             @Value("${face.review-threshold:0.40}") float reviewThreshold,
                             @Value("${face.liveness.threshold:0.5}") float livenessThreshold,
@@ -102,6 +106,7 @@ public class MpFaceController {
         this.videoSeen = videoSeen;
         this.tickets = tickets;
         this.reviews = reviews;
+        this.actionLiveness = actionLiveness;
         this.matchThreshold = matchThreshold;
         this.reviewThreshold = reviewThreshold;
         this.livenessThreshold = livenessThreshold;
@@ -664,11 +669,15 @@ public class MpFaceController {
      * <ul>
      *   <li><b>能判</b>：画面里有没有人。只把证件放桌上拍，人脸数为 0，直接拒。</li>
      *   <li><b>能判</b>：那张脸是不是活人。纸质照片(printScore)、屏幕翻拍(replayScore)会被拦。</li>
-     *   <li><b>判不了</b>：证件真伪、证件上的人是不是举证件的人、证件是不是别人的。
-     *       这三件事只有两条路——OCR 身份证号跟档案比对，或者给参保人建底照后走 {@code /verify} 比对。</li>
+     *   <li><b>辅助参考</b>（2026-12-30）：在同一张图里找证件上的小头像，与举证人本人脸算 SFace 相似度，
+     *       返回 {@code idCardFaceSimilarity} / {@code idCardFaceMatch} / {@code idCardFaceNote}。
+     *       不自动拦截、不写「人证一致」结论；检不出证件小头像就明确回「证件头像无法识别」。</li>
+     *   <li><b>判不了</b>：证件真伪、证件上的姓名/身份证号是不是属于这个人。
+     *       这两件事需要 OCR 加档案比对，或走医保局/政务云申请公安实名核身接口。</li>
      * </ul>
      *
-     * <p>结论口径：这是「存证质量 + 防翻拍」，<b>不是身份认证结论</b>，别拿去当"已证明是本人"的依据。
+     * <p>结论口径：这是「存证质量 + 防翻拍 + 辅助相似度留痕」，<b>不是身份认证结论</b>，
+     * 别拿去当"已证明是本人"的依据。
      * 每次调用都落 {@link FaceVerifyLog}，userId 固定写 HOLD_IDCARD（这条链路不针对任何已建档人员），
      * 事后按月看 label 分布，就知道误拒是集中在逆光还是脸太小。
      *
@@ -728,18 +737,26 @@ public class MpFaceController {
             return ok(data);
         }
 
+        // 辅助比对：证件小头像 vs 本人脸。不参与 pass/decision，只作为相似度留痕给现场人工核对参考。
+        IdCardFaceComparison cmp = engine.compareIdCardFace(file.getBytes(), a.embedding());
+        data.put("idCardFaceMatch", cmp.status());
+        data.put("idCardFaceSimilarity", cmp.cosine() == null ? null : round(cmp.cosine()));
+        data.put("idCardFaceNote", cmp.note());
+        data.put("referenceOnly", true);
+
         data.put("pass", true);
         data.put("decision", "PASS");
         data.put("reason", "活体通过");
         data.put("qualityWarn", qualityWarn);
-        recordHold(sc, bizId, operator, true, live, qualityWarn, "活体通过", t0);
+        recordHold(sc, bizId, operator, true, live, qualityWarn, "活体通过；" + cmp.note(), t0);
         return ok(data);
     }
 
     /**
      * 手持身份证活体的留痕。
      *
-     * <p>与核验共用一个 TSV：这条链路不做比对，cosine/threshold 恒为 null，
+     * <p>与核验共用一个 TSV：这条链路不做正式比对，cosine/threshold 恒为 null，
+     * 证件头像辅助相似度只写进 reason 留痕、不参与判定；
      * 事后统计靠 scene + label 两个字段就能定位现场问题出在哪。
      */
     private void recordHold(String scene, String bizId, String operator, boolean pass,
@@ -1438,6 +1455,51 @@ public class MpFaceController {
         }
     }
 
+
+    /**
+     * 采集页动作活体：随机出「眨眨眼」或「摇摇头」（2026-12-30）。
+     * <p>
+     * 仅用于真实照片采集测试页「通过才存图」，不进小程序业务链路。
+     */
+    @GetMapping("/action-liveness/challenge")
+    public Map<String, Object> actionChallenge() {
+        return ok(actionLiveness.challenge());
+    }
+
+    /**
+     * 采集页动作活体判定：连续多帧逐帧验静默活体 + 动作完成。
+     * <p>
+     * 任一面具/翻拍/无人脸帧直接拒；动作指标与逐帧明细一并返回便于调阈值。
+     */
+    @PostMapping("/action-liveness/verify")
+    public Map<String, Object> actionVerify(@RequestParam("action") String action,
+                                            @RequestParam("frames") List<MultipartFile> frames) {
+        long t0 = System.currentTimeMillis();
+        if (frames == null || frames.isEmpty()) {
+            return ok(fail("没有收到动作帧，请重试"));
+        }
+        List<byte[]> images = new ArrayList<>();
+        for (MultipartFile f : frames) {
+            if (f == null || f.isEmpty()) {
+                return ok(fail("动作帧为空，请重试"));
+            }
+            try {
+                images.add(f.getBytes());
+            } catch (IOException e) {
+                return ok(fail("读取动作帧失败，请重试"));
+            }
+        }
+        ActionLivenessResult r = actionLiveness.evaluate(action, images);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("pass", r.pass());
+        data.put("decision", r.pass() ? "PASS" : "REJECT");
+        data.put("action", r.action());
+        data.put("reason", r.reason());
+        data.put("detail", r.detail());
+        data.put("frames", ActionLivenessService.frameMaps(r));
+        data.put("costMs", System.currentTimeMillis() - t0);
+        return ok(data);
+    }
 
     private Map<String, Object> ok(Object data) {
         Map<String, Object> m = new LinkedHashMap<>();

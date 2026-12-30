@@ -1,6 +1,8 @@
 package com.ltci.face.engine;
 
+import com.ltci.face.engine.model.ActionFrame;
 import com.ltci.face.engine.model.FaceAnalysis;
+import com.ltci.face.engine.model.IdCardFaceComparison;
 import com.ltci.face.engine.model.LivenessResult;
 
 /**
@@ -38,4 +40,24 @@ public interface FaceEngine {
      * 活体检测。当前实现不具备该能力时返回 supported = false。
      */
     LivenessResult liveness(byte[] imageBytes);
+
+    /**
+     * 手持身份证照片中「证件小头像 vs 举证人本人脸」的辅助相似度（2026-12-30）。
+     *
+     * <p>只作辅助留痕，不自动拦截、不写「人证一致」结论；检不出证件小头像时
+     * 返回 {@code NO_ID_FACE}，由前端明确提示「证件头像无法识别」。
+     *
+     * @param imageBytes      同一张手持身份证照片
+     * @param personEmbedding 本人脸特征（通常取同一张照片中最大的那张脸）
+     */
+    IdCardFaceComparison compareIdCardFace(byte[] imageBytes, float[] personEmbedding);
+
+    /** 是否具备「睁眼/闭眼」微分类能力（动作活体中的眨眼判定依赖它）。 */
+    boolean supportsBlink();
+
+    /**
+     * 动作活体单帧分析：YuNet 5 点（头部偏转 + 眼部 ROI）+ MiniFASNet 静默活体 + OCEC 睁眼概率。
+     * 不提 SFace 特征，比 analyze 更轻，适合连续多帧采集。
+     */
+    ActionFrame analyzeAction(byte[] imageBytes);
 }

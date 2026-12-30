@@ -1,8 +1,11 @@
 package com.ltci.face.engine;
 
+import com.ltci.face.engine.liveness.EyeBlinkDetector;
 import com.ltci.face.engine.liveness.MiniFasNetLivenessDetector;
+import com.ltci.face.engine.model.ActionFrame;
 import com.ltci.face.engine.model.FaceAnalysis;
 import com.ltci.face.engine.model.FaceQuality;
+import com.ltci.face.engine.model.IdCardFaceComparison;
 import com.ltci.face.engine.model.LivenessResult;
 import jakarta.annotation.PostConstruct;
 import nu.pattern.OpenCV;
@@ -59,9 +62,13 @@ public class OpenCvSFaceEngine implements FaceEngine {
     private final double minBrightness;
     private final double maxBrightness;
     private final double minSharpness;
+    private final float miniDetectThreshold;
     private final MiniFasNetLivenessDetector livenessDetector;
+    private final EyeBlinkDetector eyeBlinkDetector;
 
     private FaceDetectorYN detector;
+    /** 专用于手持身份证照片里「证件小头像」的低阈值检测器，不改动正式链路的 detectThreshold。 */
+    private FaceDetectorYN miniDetector;
     private FaceRecognizerSF recognizer;
     private volatile boolean ready;
     /** detector 的 inputSize 是实例状态，必须串行调用 */
@@ -76,7 +83,9 @@ public class OpenCvSFaceEngine implements FaceEngine {
             @Value("${face.quality.min-brightness:40}") double minBrightness,
             @Value("${face.quality.max-brightness:220}") double maxBrightness,
             @Value("${face.quality.min-sharpness:60}") double minSharpness,
-            MiniFasNetLivenessDetector livenessDetector) {
+            @Value("${face.idcard.mini-detect-threshold:0.25}") float miniDetectThreshold,
+            MiniFasNetLivenessDetector livenessDetector,
+            EyeBlinkDetector eyeBlinkDetector) {
         this.yunetPath = yunetPath;
         this.sfacePath = sfacePath;
         this.detectThreshold = detectThreshold;
@@ -85,7 +94,9 @@ public class OpenCvSFaceEngine implements FaceEngine {
         this.minBrightness = minBrightness;
         this.maxBrightness = maxBrightness;
         this.minSharpness = minSharpness;
+        this.miniDetectThreshold = miniDetectThreshold;
         this.livenessDetector = livenessDetector;
+        this.eyeBlinkDetector = eyeBlinkDetector;
     }
 
     @PostConstruct
@@ -95,10 +106,12 @@ public class OpenCvSFaceEngine implements FaceEngine {
             String sface = ModelFiles.stage(sfacePath);
             long t0 = System.currentTimeMillis();
             detector = FaceDetectorYN.create(yunet, "", new Size(320, 320), detectThreshold, 0.3f, 5000);
+            miniDetector = FaceDetectorYN.create(yunet, "", new Size(320, 320), miniDetectThreshold, 0.3f, 5000);
             recognizer = FaceRecognizerSF.create(sface, "");
             ready = true;
-            log.info("人脸引擎就绪: YuNet={}, SFace={}, 活体={}, 耗时={}ms",
+            log.info("人脸引擎就绪: YuNet={}, SFace={}, 活体={}, 眨眼={}, 耗时={}ms",
                     yunet, sface, livenessDetector.isReady() ? "MiniFASNet(V2+V1SE)" : "未加载",
+                    eyeBlinkDetector.isReady() ? "OCEC" : "未加载",
                     System.currentTimeMillis() - t0);
         } catch (Exception e) {
             ready = false;
@@ -287,6 +300,250 @@ public class OpenCvSFaceEngine implements FaceEngine {
             return LivenessResult.unsupported("未检测到人脸，无法做活体判定");
         }
         return a.liveness() != null ? a.liveness() : LivenessResult.unsupported("活体判定未返回结果");
+    }
+
+    @Override
+    public boolean supportsBlink() {
+        return eyeBlinkDetector.isReady();
+    }
+
+    @Override
+    public ActionFrame analyzeAction(byte[] imageBytes) {
+        long t0 = System.currentTimeMillis();
+        if (!ready) {
+            throw new IllegalStateException("人脸引擎未就绪，请检查模型文件是否存在于 models/ 目录");
+        }
+        if (imageBytes == null || imageBytes.length == 0) {
+            return ActionFrame.empty(System.currentTimeMillis() - t0);
+        }
+        Mat src = decode(imageBytes);
+        if (src == null || src.empty()) {
+            return ActionFrame.empty(System.currentTimeMillis() - t0);
+        }
+        Mat work = null;
+        Mat faces = new Mat();
+        try {
+            int side = Math.min(640, maxSide);
+            int maxDim = Math.max(src.cols(), src.rows());
+            double scale = maxDim <= side ? 1.0 : (double) side / maxDim;
+            if (scale == 1.0) {
+                work = src;
+            } else {
+                work = new Mat();
+                Imgproc.resize(src, work, new Size(Math.round(src.cols() * scale), Math.round(src.rows() * scale)));
+            }
+            synchronized (detectLock) {
+                detector.setInputSize(new Size(work.cols(), work.rows()));
+                detector.detect(work, faces);
+            }
+            if (faces.rows() == 0) {
+                return ActionFrame.empty(System.currentTimeMillis() - t0);
+            }
+            int bestIdx = pickLargest(faces);
+            float[] row = new float[YUNET_COLS];
+            faces.get(bestIdx, 0, row);
+            int[] workBox = {(int) row[0], (int) row[1], (int) row[2], (int) row[3]};
+            double eyeDist = Math.hypot(row[4] - row[6], row[5] - row[7]);
+            // 正脸鼻尖在两眼中点，左右转头时横向偏移随眼距放大，用眼距归一化消掉远近影响
+            double yaw = eyeDist > 0 ? (row[8] - (row[4] + row[6]) / 2.0) / eyeDist : 0;
+
+            float left = -1f, right = -1f;
+            if (eyeBlinkDetector.isReady() && eyeDist > 8) {
+                // 官方 OCEC 训练用紧眼框，宽高比约 1.84（mean 20.94x11.39）；由 YuNet 眼中心与眼距推导
+                double ew = Math.max(12, eyeDist * 0.62);
+                double eh = Math.max(7, eyeDist * 0.34);
+                left = eyeOpenProb(work, row[4], row[5], ew, eh);
+                right = eyeOpenProb(work, row[6], row[7], ew, eh);
+            }
+            LivenessResult live = livenessDetector.predict(work, workBox);
+            return new ActionFrame(faces.rows(), yaw, left, right, live, null,
+                    System.currentTimeMillis() - t0);
+        } finally {
+            faces.release();
+            if (work != null && work != src) {
+                work.release();
+            }
+            src.release();
+        }
+    }
+
+    private float eyeOpenProb(Mat work, double cx, double cy, double w, double h) {
+        int x1 = Math.max(0, (int) Math.round(cx - w / 2));
+        int y1 = Math.max(0, (int) Math.round(cy - h / 2));
+        int x2 = Math.min(work.cols(), (int) Math.round(cx + w / 2));
+        int y2 = Math.min(work.rows(), (int) Math.round(cy + h / 2));
+        if (x2 - x1 < 6 || y2 - y1 < 4) {
+            return -1f;
+        }
+        Mat roi = new Mat(work, new org.opencv.core.Rect(x1, y1, x2 - x1, y2 - y1));
+        try {
+            return eyeBlinkDetector.openProbability(roi);
+        } finally {
+            roi.release();
+        }
+    }
+
+    /**
+     * 手持身份证照片里「证件小头像 vs 举证人本人脸」的辅助相似度（2026-12-30）。
+     *
+     * <p>证件上那张小脸在手持照片里通常只有几十像素宽，正式链路 0.7 阈值 + 只取最大脸
+     * 根本看不到它，所以这里单独用低阈值检测器在较高分辨率下找第二张脸，再裁出来放大精检
+     * 提 SFace 特征，与本人脸特征算余弦。
+     *
+     * <p><b>只作辅助留痕</b>：不拦截、不写「人证一致」结论；检不出证件小头像直接返回
+     * {@code NO_ID_FACE}，不拿本人脸自己跟自己比。
+     */
+    @Override
+    public IdCardFaceComparison compareIdCardFace(byte[] imageBytes, float[] personEmbedding) {
+        if (!ready || miniDetector == null || personEmbedding == null || personEmbedding.length == 0) {
+            return IdCardFaceComparison.unavailable("人脸引擎未就绪或本人特征缺失，无法做辅助比对");
+        }
+        if (imageBytes == null || imageBytes.length == 0) {
+            return IdCardFaceComparison.noIdFace();
+        }
+        Mat src = decode(imageBytes);
+        if (src == null || src.empty()) {
+            return IdCardFaceComparison.noIdFace();
+        }
+        Mat work = null;
+        Mat roi = null;
+        Mat up = null;
+        Mat allFaces = new Mat();
+        Mat refined = new Mat();
+        Mat aligned = new Mat();
+        Mat feat = new Mat();
+        Mat faceRow = null;
+        try {
+            // 分辨率沿用 maxSide（1280）：YuNet 在更大输入上检出率反而下降，改靠低阈值找小脸
+            int side = Math.max(maxSide, 1280);
+            int maxDim = Math.max(src.cols(), src.rows());
+            double scale = maxDim <= side ? 1.0 : (double) side / maxDim;
+            if (scale == 1.0) {
+                work = src;
+            } else {
+                work = new Mat();
+                Imgproc.resize(src, work, new Size(Math.round(src.cols() * scale), Math.round(src.rows() * scale)));
+            }
+            synchronized (detectLock) {
+                miniDetector.setInputSize(new Size(work.cols(), work.rows()));
+                miniDetector.detect(work, allFaces);
+            }
+            if (allFaces.rows() <= 1) {
+                return IdCardFaceComparison.noIdFace();
+            }
+
+            // 本人脸：一次检测里面积最大的那张，与「取最大脸」口径一致
+            int mainIdx = pickLargest(allFaces);
+            float[] mainRow = new float[YUNET_COLS];
+            allFaces.get(mainIdx, 0, mainRow);
+            double mainArea = (double) mainRow[2] * mainRow[3];
+
+            // 证件小头像：与本人脸不重叠、面积明显更小、五官大致端正中取最大的一张
+            int candIdx = -1;
+            double candArea = -1;
+            float[] row = new float[YUNET_COLS];
+            for (int i = 0; i < allFaces.rows(); i++) {
+                allFaces.get(i, 0, row);
+                double w = row[2], h = row[3], area = w * h;
+                double eyeDist = Math.hypot(row[4] - row[6], row[5] - row[7]);
+                double eyeRatio = w > 0 ? eyeDist / w : 0;
+                if (w < 14 || h < 14) {
+                    continue;
+                }
+                if (area > mainArea * 0.45) {
+                    continue;
+                }
+                if (iou(row, mainRow) > 0.15) {
+                    continue;
+                }
+                if (eyeRatio < 0.28) {
+                    continue;
+                }
+                if (area > candArea) {
+                    candArea = area;
+                    candIdx = i;
+                }
+            }
+            if (candIdx < 0) {
+                return IdCardFaceComparison.noIdFace();
+            }
+            float[] cand = new float[YUNET_COLS];
+            allFaces.get(candIdx, 0, cand);
+
+            // 裁出候选区域放大后再检一次：小脸关键点更准，SFace 特征质量明显好于直接拿整图的小框
+            int pad = (int) Math.round(Math.max(cand[2], cand[3]) * 0.6 / scale);
+            int x = Math.max(0, (int) Math.round(cand[0] / scale) - pad);
+            int y = Math.max(0, (int) Math.round(cand[1] / scale) - pad);
+            int w = Math.min(src.cols() - x, (int) Math.round(cand[2] / scale) + pad * 2);
+            int h = Math.min(src.rows() - y, (int) Math.round(cand[3] / scale) + pad * 2);
+            if (w < 16 || h < 16) {
+                return IdCardFaceComparison.noIdFace();
+            }
+            roi = src.submat(y, y + h, x, x + w);
+            double upScale = Math.min(4.0, Math.max(1.0, 180.0 / Math.max(1.0, cand[2] / scale)));
+            up = new Mat();
+            Imgproc.resize(roi, up, new Size(Math.round(w * upScale), Math.round(h * upScale)),
+                    0, 0, Imgproc.INTER_CUBIC);
+
+            Mat useMat = work;
+            float[] useRow = cand;
+            double widthDivisor = scale;
+            synchronized (detectLock) {
+                miniDetector.setInputSize(new Size(up.cols(), up.rows()));
+                miniDetector.detect(up, refined);
+            }
+            if (refined.rows() > 0) {
+                int best = -1;
+                double bestDist = Double.MAX_VALUE;
+                double cx = up.cols() / 2.0, cy = up.rows() / 2.0;
+                for (int i = 0; i < refined.rows(); i++) {
+                    refined.get(i, 0, row);
+                    double d = Math.hypot(row[0] + row[2] / 2.0 - cx, row[1] + row[3] / 2.0 - cy);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        best = i;
+                    }
+                }
+                refined.get(best, 0, useRow);
+                useMat = up;
+                widthDivisor = upScale;
+            }
+
+            faceRow = new Mat(1, YUNET_COLS, CvType.CV_32F);
+            faceRow.put(0, 0, useRow);
+            recognizer.alignCrop(useMat, faceRow, aligned);
+            recognizer.feature(aligned, feat);
+            float[] idEmbedding = new float[feat.cols()];
+            feat.get(0, 0, idEmbedding);
+            float cos = cosine(personEmbedding, idEmbedding);
+            int idWidth = (int) Math.round(useRow[2] / widthDivisor);
+            String note = "证件头像辅助相似度 " + String.format("%.1f%%", Math.max(0, cos) * 100)
+                    + "（仅供参考，不作为人证一致结论；以人工核对为准）";
+            log.info("证件头像辅助比对 cos={} 证件头像宽={}px", Math.round(cos * 10000d) / 10000d, idWidth);
+            return new IdCardFaceComparison("COMPARED", (double) cos, idWidth, note);
+        } catch (RuntimeException e) {
+            log.warn("证件头像辅助比对失败：{}", e.getMessage());
+            return IdCardFaceComparison.noIdFace();
+        } finally {
+            if (faceRow != null) faceRow.release();
+            aligned.release();
+            feat.release();
+            refined.release();
+            allFaces.release();
+            if (up != null) up.release();
+            if (roi != null) roi.release();
+            if (work != null && work != src) work.release();
+            src.release();
+        }
+    }
+
+    private static double iou(float[] a, float[] b) {
+        double x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+        double x2 = Math.min(a[0] + a[2], b[0] + b[2]);
+        double y2 = Math.min(a[1] + a[3], b[1] + b[3]);
+        double inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+        double union = (double) a[2] * a[3] + (double) b[2] * b[3] - inter;
+        return union <= 0 ? 0 : inter / union;
     }
 
     private Mat decode(byte[] imageBytes) {
