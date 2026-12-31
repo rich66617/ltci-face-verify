@@ -1548,6 +1548,65 @@ public class MpFaceController {
         return actionResult(action, images, t0);
     }
 
+    /**
+     * 流式动作活体：开始会话（2026-12-31）。
+     * <p>
+     * 与一次性收 10 帧的 /verify-json 相比，逐帧送入、动作一旦成立立即判定通过并结束，
+     * 用户只需做一次动作，不用为了填满固定窗口反复眨眼/摇头（反复眨眼会拉低睁眼基线反而失败）。
+     */
+    @PostMapping("/action-liveness/stream/start")
+    public Map<String, Object> actionStreamStart() {
+        return ok(actionLiveness.startStream());
+    }
+
+    /**
+     * 流式动作活体：送入一帧并立即判定。
+     * 请求体：{@code {"sessionId":"...","frame":"/9j/4AAQ..."}}。
+     * 返回 done=false 继续送帧；done=true 时带 pass/reason/detail/frames，通过则附 actionToken。
+     */
+    @PostMapping("/action-liveness/stream/frame")
+    public Map<String, Object> actionStreamFrame(@RequestBody Map<String, Object> body) {
+        long t0 = System.currentTimeMillis();
+        if (body == null) {
+            return ok(fail("没有收到动作帧，请重试"));
+        }
+        String sessionId = body.get("sessionId") == null ? "" : String.valueOf(body.get("sessionId"));
+        String raw = body.get("frame") == null ? "" : String.valueOf(body.get("frame"));
+        if (raw.isBlank()) {
+            return ok(fail("动作帧为空，请重试"));
+        }
+        byte[] image;
+        try {
+            String b64 = raw.trim();
+            int comma = b64.indexOf(',');
+            if (b64.startsWith("data:image/") && comma > 0) {
+                b64 = b64.substring(comma + 1);
+            }
+            image = Base64.getDecoder().decode(b64);
+        } catch (IllegalArgumentException e) {
+            return ok(fail("动作帧格式错误，请重试"));
+        }
+        Map<String, Object> data = actionLiveness.streamFrame(sessionId, image);
+        if (Boolean.TRUE.equals(data.get("done")) && Boolean.TRUE.equals(data.get("pass"))
+                && data.get("actionToken") == null) {
+            Object act = data.get("action");
+            if (act != null && !String.valueOf(act).isBlank()) {
+                data.put("actionToken", actionTokens.issue(String.valueOf(act)));
+            }
+        }
+        data.put("costMs", System.currentTimeMillis() - t0);
+        return ok(data);
+    }
+
+    /** 流式动作活体：取消会话（弹层关闭/取消时清理服务端会话）。 */
+    @PostMapping("/action-liveness/stream/cancel")
+    public Map<String, Object> actionStreamCancel(@RequestBody Map<String, Object> body) {
+        String sessionId = body == null || body.get("sessionId") == null ? "" : String.valueOf(body.get("sessionId"));
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("cancelled", actionLiveness.cancelStream(sessionId));
+        return ok(data);
+    }
+
     private Map<String, Object> actionResult(String action, List<byte[]> images, long t0) {
         ActionLivenessResult r = actionLiveness.evaluate(action, images);
         Map<String, Object> data = new LinkedHashMap<>();
