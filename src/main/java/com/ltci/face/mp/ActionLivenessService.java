@@ -227,6 +227,26 @@ public class ActionLivenessService {
         }
     }
 
+    /**
+     * 采集照「正脸」检查（2026-12-31）：动作通过后前端停留约 2 秒抓正脸照，
+     * 期间逐帧调用本接口拿 yaw / 睁眼概率 / 静默活体，挑最正、睁眼、真人的一帧当采集照。
+     * <p>
+     * 无状态单帧分析：不参与动作判定，不签发令牌，也不写任何记录。
+     * 返回 {@code face=true} 表示画面里正好一张脸；{@code yaw} 越小越接近正脸。
+     */
+    public Map<String, Object> checkFront(byte[] image) {
+        ActionFrame f;
+        try {
+            f = engine.analyzeAction(image);
+        } catch (Exception e) {
+            log.warn("正脸检查分析失败: {}", e.getMessage());
+            f = ActionFrame.empty(0);
+        }
+        Map<String, Object> out = new LinkedHashMap<>(frameMap(f));
+        out.put("face", f.hasFace() && f.faceCount() == 1);
+        return out;
+    }
+
     /** 结束并清理会话（前端取消/关闭弹层时调用）。 */
     public boolean cancelStream(String sessionId) {
         if (sessionId == null) return false;

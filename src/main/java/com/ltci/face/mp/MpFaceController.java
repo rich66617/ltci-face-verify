@@ -1598,6 +1598,34 @@ public class MpFaceController {
         return ok(data);
     }
 
+    /**
+     * 动作通过后的「正脸照」单帧检查（2026-12-31）。
+     * <p>
+     * 动作成立那一刻头往往还偏着（摇头刚结束）或闭着眼（眨眼），直接抓帧会得到歪脸照。
+     * 前端通过后停留约 2 秒让用户回正脸，期间逐帧调本接口，按返回的 yaw / 睁眼 / 静默活体
+     * 挑出最正脸的一帧当采集照；本接口无状态，不签发令牌。
+     * 请求体：{@code {"frame":"/9j/4AAQ..."}}。
+     */
+    @PostMapping("/action-liveness/front-check")
+    public Map<String, Object> actionFrontCheck(@RequestBody Map<String, Object> body) {
+        String raw = body == null || body.get("frame") == null ? "" : String.valueOf(body.get("frame"));
+        if (raw.isBlank()) {
+            return ok(fail("没有收到采集帧，请重试"));
+        }
+        byte[] image;
+        try {
+            String b64 = raw.trim();
+            int comma = b64.indexOf(',');
+            if (b64.startsWith("data:image/") && comma > 0) {
+                b64 = b64.substring(comma + 1);
+            }
+            image = Base64.getDecoder().decode(b64);
+        } catch (IllegalArgumentException e) {
+            return ok(fail("采集帧格式错误，请重试"));
+        }
+        return ok(actionLiveness.checkFront(image));
+    }
+
     /** 流式动作活体：取消会话（弹层关闭/取消时清理服务端会话）。 */
     @PostMapping("/action-liveness/stream/cancel")
     public Map<String, Object> actionStreamCancel(@RequestBody Map<String, Object> body) {
