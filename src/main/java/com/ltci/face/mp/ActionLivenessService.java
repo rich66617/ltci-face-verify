@@ -203,6 +203,22 @@ public class ActionLivenessService {
             int idx = st.frames.size();
             out.put("frame", frameMap(f));
 
+            // 临时诊断：眨眼动作逐帧记录指标并存帧，定位「睁眼却判成闭眼」的基线过低问题
+            if ("BLINK".equals(st.action)) {
+                log.info(String.format("BLINK 帧%d yaw=%.3f eyeL=%.3f eyeR=%.3f faces=%d live=%s",
+                        idx, f.yaw(), f.eyeOpenLeft(), f.eyeOpenRight(), f.faceCount(),
+                        f.liveness() != null && f.liveness().live()));
+                try {
+                    java.io.File dir = new java.io.File("调试图/blink/" + st.id);
+                    if (!dir.exists()) dir.mkdirs();
+                    try (java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                            new java.io.File(dir, String.format("f%02d.jpg", idx)))) {
+                        fo.write(image);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
             // 硬性拒绝：与批量判定逐条一致
             String reject = frameRejectReason(f, idx);
             if (reject != null) {
